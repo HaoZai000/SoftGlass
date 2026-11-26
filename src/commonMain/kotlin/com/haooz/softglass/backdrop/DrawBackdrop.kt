@@ -55,6 +55,7 @@ fun Modifier.drawBackdrop(
     shadow: (() -> Shadow?)? = DefaultShadow,
     layerBlock: (GraphicsLayerScope.() -> Unit)? = null,
     onDrawSurface: (DrawScope.() -> Unit)? = null,
+    onDrawBackdrop: (DrawScope.(DrawScope.() -> Unit) -> Unit)? = null,
 ): Modifier {
     // layerBlock 既是采样层的逆变换来源，也是节点自身的图层变换（按钮随滚动渐显靠 alpha）
     val base = if (layerBlock != null) graphicsLayer(layerBlock) else this
@@ -67,6 +68,7 @@ fun Modifier.drawBackdrop(
         effects = effects,
         layerBlock = layerBlock,
         onDrawSurface = onDrawSurface,
+        onDrawBackdrop = onDrawBackdrop,
     )
 }
 
@@ -76,10 +78,11 @@ private class DrawBackdropElement(
     val effects: GlassEffectScope.() -> Unit,
     val layerBlock: (GraphicsLayerScope.() -> Unit)?,
     val onDrawSurface: (DrawScope.() -> Unit)?,
+    val onDrawBackdrop: (DrawScope.(DrawScope.() -> Unit) -> Unit)?,
 ) : ModifierNodeElement<DrawBackdropNode>() {
 
     override fun create(): DrawBackdropNode = DrawBackdropNode(
-        backdrop, shapeProvider, effects, layerBlock, onDrawSurface,
+        backdrop, shapeProvider, effects, layerBlock, onDrawSurface, onDrawBackdrop,
     )
 
     override fun update(node: DrawBackdropNode) {
@@ -88,6 +91,7 @@ private class DrawBackdropElement(
         node.effects = effects
         node.layerBlock = layerBlock
         node.onDrawSurface = onDrawSurface
+        node.onDrawBackdrop = onDrawBackdrop
         node.invalidateDrawCache()
     }
 
@@ -98,6 +102,7 @@ private class DrawBackdropElement(
         properties["effects"] = effects
         properties["layerBlock"] = layerBlock
         properties["onDrawSurface"] = onDrawSurface
+        properties["onDrawBackdrop"] = onDrawBackdrop
     }
 
     override fun equals(other: Any?): Boolean {
@@ -108,6 +113,7 @@ private class DrawBackdropElement(
         if (effects != other.effects) return false
         if (layerBlock != other.layerBlock) return false
         if (onDrawSurface != other.onDrawSurface) return false
+        if (onDrawBackdrop != other.onDrawBackdrop) return false
         return true
     }
 
@@ -117,6 +123,7 @@ private class DrawBackdropElement(
         result = 31 * result + effects.hashCode()
         result = 31 * result + (layerBlock?.hashCode() ?: 0)
         result = 31 * result + (onDrawSurface?.hashCode() ?: 0)
+        result = 31 * result + (onDrawBackdrop?.hashCode() ?: 0)
         return result
     }
 }
@@ -127,6 +134,7 @@ private class DrawBackdropNode(
     var effects: GlassEffectScope.() -> Unit,
     var layerBlock: (GraphicsLayerScope.() -> Unit)?,
     var onDrawSurface: (DrawScope.() -> Unit)?,
+    var onDrawBackdrop: (DrawScope.(DrawScope.() -> Unit) -> Unit)?,
 ) : LayoutModifierNode, DrawModifierNode, GlobalPositionAwareModifierNode,
     ObserverModifierNode, Modifier.Node() {
 
@@ -148,13 +156,18 @@ private class DrawBackdropNode(
 
     private var padding by mutableFloatStateOf(0f)
 
+    private val sourceBlock: DrawScope.() -> Unit = {
+        with(backdrop) {
+            drawBackdrop(density = effectScope, coordinates = layoutCoordinates, layerBlock = layerBlock)
+        }
+    }
+
     private val recordBackdropBlock: DrawScope.() -> Unit = {
         val canvas = drawContext.canvas
         val padding = padding
         if (padding != 0f) canvas.translate(padding, padding)
-        with(backdrop) {
-            drawBackdrop(density = effectScope, coordinates = layoutCoordinates, layerBlock = layerBlock)
-        }
+        val custom = onDrawBackdrop
+        if (custom != null) custom(this, sourceBlock) else sourceBlock()
         if (padding != 0f) canvas.translate(-padding, -padding)
     }
 
