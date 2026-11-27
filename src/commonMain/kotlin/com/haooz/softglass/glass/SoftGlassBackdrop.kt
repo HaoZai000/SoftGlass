@@ -32,32 +32,82 @@ private const val LEVEL_BLUR_RADIUS = 1
 /** 第 1 级的等效 σ（第 0 级 texel）。 */
 private const val LEVEL1_SIGMA = 3f
 
+/**
+ * 金字塔烘焙的可选本地加速钩子。
+ *
+ * 由宿主在启动时注入（例如 Android 侧用 Rust/JNI 实现）。输入第 0 级像素与尺寸，
+ * 返回 [levelCount] 级像素（含第 0 级）；返回 null 或长度不符时必须回退内置实现。
+ * 返回值必须与 [buildPyramidKotlin] 逐像素一致，否则玻璃外观会漂移。
+ */
+object SoftGlassBackdropAccelerator {
+    var pyramidBuilder: ((pixels: IntArray, width: Int, height: Int, levelCount: Int, blurRadius: Int) -> Array<IntArray>?)? = null
+
+    /** 调试用：同时跑一遍 Kotlin 实现逐像素对比，生产环境保持 false。 */
+    var verify: Boolean = false
+}
+
 /** 由壁纸构建金字塔；逐级 1/2 降采样 + 三次盒式模糊。 */
 fun prepareSoftGlassBackdrop(wallpaper: ImageBitmap): SoftGlassBackdrop? {
     if (wallpaper.width <= 0 || wallpaper.height <= 0) return null
     return runCatching {
         val base = scaleToMaxEdge(wallpaper.asSoftwareBitmap(), BASE_MAX_EDGE)
-        var width = base.width
-        var height = base.height
-        var pixels = base.toPixelMap().buffer
+        val basePixels = base.toPixelMap().buffer
+
+        val accelerated = SoftGlassBackdropAccelerator.pyramidBuilder
+            ?.invoke(basePixels, base.width, base.height, LEVEL_COUNT, LEVEL_BLUR_RADIUS)
+            ?.takeIf { it.size == LEVEL_COUNT - 1 }
+            ?.let { arrayOf(basePixels, *it) }
+
+        val pyramid = accelerated ?: buildPyramidKotlin(basePixels, base.width, base.height)
+        if (SoftGlassBackdropAccelerator.verify) {
+            if (accelerated == null) {
+                println("SoftGlassPyramid fallback")
+            } else {
+                val reference = buildPyramidKotlin(basePixels, base.width, base.height)
+                var same = true
+                for (i in 0 until LEVEL_COUNT) {
+                    if (!accelerated[i].contentEquals(reference[i])) {
+                        same = false
+                        println("SoftGlassPyramid mismatch at level $i")
+                    }
+                }
+                if (same) println("SoftGlassPyramid verify ok")
+            }
+        }
 
         val levels = ArrayList<ImageBitmap>(LEVEL_COUNT)
-        levels += createGlassImageBitmap(pixels, width, height)
-        for (i in 1 until LEVEL_COUNT) {
-            val nextW = (width / 2).coerceAtLeast(1)
-            val nextH = (height / 2).coerceAtLeast(1)
-            if (nextW == width && nextH == height) {
-                levels += levels.last()
-                continue
-            }
-            pixels = downsample2x(pixels, width, height, nextW, nextH)
-            width = nextW
-            height = nextH
-            boxBlurTriple(pixels, width, height, LEVEL_BLUR_RADIUS)
-            levels += createGlassImageBitmap(pixels, width, height)
+        var width = base.width
+        var height = base.height
+        for (i in 0 until LEVEL_COUNT) {
+            levels += createGlassImageBitmap(pyramid[i], width, height)
+            width = (width / 2).coerceAtLeast(1)
+            height = (height / 2).coerceAtLeast(1)
         }
         SoftGlassBackdrop(levels = levels, meanLuma = meanLumaOf(levels.last()))
     }.getOrNull()
+}
+
+/** 内置实现：逐级 1/2 降采样 + 三次盒式模糊，返回每级像素（含第 0 级）。 */
+private fun buildPyramidKotlin(pixels: IntArray, width: Int, height: Int): Array<IntArray> {
+    val levels = arrayOfNulls<IntArray>(LEVEL_COUNT)
+    var current = pixels
+    var w = width
+    var h = height
+    levels[0] = current
+    for (i in 1 until LEVEL_COUNT) {
+        val nextW = (w / 2).coerceAtLeast(1)
+        val nextH = (h / 2).coerceAtLeast(1)
+        if (nextW == w && nextH == h) {
+            levels[i] = current
+            continue
+        }
+        current = downsample2x(current, w, h, nextW, nextH)
+        w = nextW
+        h = nextH
+        boxBlurTriple(current, w, h, LEVEL_BLUR_RADIUS)
+        levels[i] = current
+    }
+    return levels.requireNoNulls()
 }
 
 data class LevelPair(val a: Int, val b: Int, val t: Float)

@@ -14,36 +14,52 @@ import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
-private data class SoftGlassProgramKey(
-    val width: Int,
-    val height: Int,
-    val radiusTenths: Int,
-)
+/**
+ * 已编译程序 + 上一次灌入的 uniform 快照。
+ *
+ * 按采样源（[keyBackdrop]）分槽，不按尺寸分：程序只由 SkSL 源码决定，尺寸与圆角
+ * 是逐绘制 uniform。同一页面的所有面板共用一份程序。
+ */
+private class SoftGlassProgramSlot(val keyBackdrop: SoftGlassBackdrop) {
+    val program: GlassShaderProgram = GlassShaderProgram(SOFT_GLASS_BODY_SHADER)
 
-private data class SoftGlassProgramConfig(
-    val style: SoftGlassStyle,
-    val backdrop: SoftGlassBackdrop,
-    val levelA: Int,
-    val levelB: Int,
-)
-
-private class SoftGlassProgramSlot(val program: GlassShaderProgram) {
-    var config: SoftGlassProgramConfig? = null
+    /** 上一次灌入的样式；为 null 表示还没灌过整套 uniform。 */
+    var appliedStyle: SoftGlassStyle? = null
+    var levelA = Int.MIN_VALUE
+    var levelB = Int.MIN_VALUE
 }
 
-/** 同尺寸同圆角共享一份已编译程序；样式与采样源只走 uniform。 */
-private object SoftGlassProgramCache {
-    private const val MAX_ENTRIES = 32
-    private val cache = LinkedHashMap<SoftGlassProgramKey, SoftGlassProgramSlot>()
+/**
+ * 按采样源共享已编译程序。
+ *
+ * 早先按 `(宽, 高, 圆角)` 分键缓存，可是尺寸 / 圆角本来就是逐绘制的 uniform，
+ * 程序与它们无关。键里带尺寸的代价是：任何「尺寸在动画中变化」的面板（拖拽落点
+ * 高亮的弹簧、展开动效）每帧都取不到缓存 → 每帧编译一次 SkSL；而且 FIFO 淘汰会
+ * 把整页卡片已编译的程序一起挤掉，动画结束后再集体重编译一轮。
+ *
+ * 现在尺寸 / 圆角走 [applySizeAndRadius] 逐帧写入。分槽键用采样源的**引用**：
+ * 一个页面/一层浮层只有一份采样源，所以既不会跨页互相覆盖 uniform，也不会在
+ * 动画期间新增槽位。
+ */
+private object SoftGlassPrograms {
+    private const val MAX_SLOTS = 4
+    private val slots = ArrayList<SoftGlassProgramSlot>(MAX_SLOTS)
+    private var unavailable = false
 
-    fun get(key: SoftGlassProgramKey, create: () -> SoftGlassProgramSlot): SoftGlassProgramSlot {
-        cache[key]?.let { return it }
-        val slot = create()
-        if (cache.size >= MAX_ENTRIES) {
-            val oldest = cache.keys.firstOrNull()
-            if (oldest != null) cache.remove(oldest)
+    fun obtain(backdrop: SoftGlassBackdrop): SoftGlassProgramSlot? {
+        if (unavailable) return null
+        slots.firstOrNull { it.keyBackdrop === backdrop }?.let {
+            // 命中时挪到末尾：策略上等价 LRU，避免活跃页面被新页面挤掉
+            slots.remove(it)
+            slots.add(it)
+            return it
         }
-        cache[key] = slot
+        val slot = runCatching { SoftGlassProgramSlot(backdrop) }
+            .onFailure { unavailable = true }
+            .getOrNull()
+            ?: return null
+        if (slots.size >= MAX_SLOTS) slots.removeAt(0)
+        slots.add(slot)
         return slot
     }
 }
@@ -66,42 +82,34 @@ fun Modifier.softGlass(
         else -> styleProvider().cornerRadius.value * density.density
     }
     val glassRadius = rawRadius.coerceIn(0f, minOf(size.width, size.height) * 0.5f)
-    val keyBase = if (backdrop != null && sizePx.width > 0) {
-        SoftGlassProgramKey(
-            width = sizePx.width,
-            height = sizePx.height,
-            radiusTenths = (glassRadius * 10f).roundToInt(),
-        )
-    } else null
-    val bodySlot = if (keyBase != null && backdrop != null) {
-        runCatching {
-            SoftGlassProgramCache.get(keyBase) {
-                SoftGlassProgramSlot(GlassShaderProgram(SOFT_GLASS_BODY_SHADER))
-            }
-        }.getOrNull()
-    } else null
     val surfaceBackdrop = backdrop
 
     onDrawBehind {
         redraw()
 
-        if (bodySlot == null || surfaceBackdrop == null) {
+        val slot = if (surfaceBackdrop != null && sizePx.width > 0) {
+            SoftGlassPrograms.obtain(surfaceBackdrop)
+        } else null
+
+        if (slot == null || surfaceBackdrop == null) {
             drawRect(Color.White.copy(alpha = 0.14f))
             return@onDrawBehind
         }
         val style = styleProvider()
         val texMap = texMapProvider()
         val levels = surfaceBackdrop.levelPair(style.smallBlurRadius * texMap[0])
-        val config = SoftGlassProgramConfig(style, surfaceBackdrop, levels.a, levels.b)
         val o = origin()
 
-        if (bodySlot.config != config) {
+        // 逐绘制写入：面板尺寸/圆角随动画变化也不会引起任何重编译
+        slot.program.applySizeAndRadius(sizePx, glassRadius)
+
+        if (slot.appliedStyle != style ||
+            slot.levelA != levels.a || slot.levelB != levels.b
+        ) {
             val ok = runCatching {
-                bodySlot.program.applyBodyUniforms(
+                slot.program.applyBodyUniforms(
                     backdrop = surfaceBackdrop,
                     style = style,
-                    panelSize = sizePx,
-                    radiusPx = glassRadius,
                     levelA = levels.a,
                     levelB = levels.b,
                     density = density.density,
@@ -111,25 +119,35 @@ fun Modifier.softGlass(
                 drawRect(Color.White.copy(alpha = 0.14f))
                 return@onDrawBehind
             }
-            bodySlot.config = config
+            slot.appliedStyle = style
+            slot.levelA = levels.a
+            slot.levelB = levels.b
         }
-        bodySlot.program.setFloat2("uOrigin", o.x, o.y)
-        bodySlot.program.setFloat4("uTexMap", texMap[0], texMap[1], texMap[2], texMap[3])
-        bodySlot.program.setFloat("uBlendT", levels.t)
+        slot.program.setFloat2("uOrigin", o.x, o.y)
+        slot.program.setFloat4("uTexMap", texMap[0], texMap[1], texMap[2], texMap[3])
+        slot.program.setFloat("uBlendT", levels.t)
         drawIntoCanvas { canvas ->
-            bodySlot.program.draw(canvas, size.width, size.height, GlassBlend.NORMAL)
+            slot.program.draw(canvas, size.width, size.height, GlassBlend.NORMAL)
         }
     }
 }
 
-private fun GlassShaderProgram.applyGeometryUniforms(
+/**
+ * 逐绘制写入的几何 uniform。
+ *
+ * 单独拆出来是这套缓存能退化成单份程序的前提：尺寸与圆角随动画变化时只需重写
+ * 这几个值，不必重新编译着色器。
+ */
+private fun GlassShaderProgram.applySizeAndRadius(
     panelSize: IntSize,
     radiusPx: Float,
-    style: SoftGlassStyle,
 ) {
     setFloat2("uSize", panelSize.width.toFloat(), panelSize.height.toFloat())
     setFloat4("uCornerRadii", radiusPx, radiusPx, radiusPx, radiusPx)
+}
 
+/** 样式派生的 uniform；只在样式对象变化时重灌。 */
+private fun GlassShaderProgram.applyStyleUniforms(style: SoftGlassStyle) {
     val edgePx = style.edgeWidth
     setFloat("uEdgePx", edgePx)
     setFloat("uInvEdgePow", 1f / style.edgePow.coerceAtLeast(0.05f))
@@ -170,13 +188,11 @@ private fun GlassShaderProgram.applySamplingUniforms(
 private fun GlassShaderProgram.applyBodyUniforms(
     backdrop: SoftGlassBackdrop,
     style: SoftGlassStyle,
-    panelSize: IntSize,
-    radiusPx: Float,
     levelA: Int,
     levelB: Int,
     density: Float,
 ) {
-    applyGeometryUniforms(panelSize, radiusPx, style)
+    applyStyleUniforms(style)
     applySamplingUniforms(backdrop, levelA, levelB)
 
     val refractionScale = style.refractionScale.coerceAtLeast(0f)

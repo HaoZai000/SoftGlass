@@ -23,6 +23,11 @@ actual class GlassShaderProgram actual constructor(source: String) {
         isFilterBitmap = true
     }
 
+    // 描边用的 Xfermode 预先建好：原来每次 draw 都 new 一个 PorterDuffXfermode，
+    // 卡片多时是一笔纯浪费，而且每次都让 Paint 变脏
+    private val lightenXfermode = PorterDuffXfermode(PorterDuff.Mode.LIGHTEN)
+    private var appliedBlend: GlassBlend? = null
+
     actual fun setFloat(name: String, value: Float) = shader.setFloatUniform(name, value)
     actual fun setFloat2(name: String, x: Float, y: Float) = shader.setFloatUniform(name, x, y)
     actual fun setFloat3(name: String, x: Float, y: Float, z: Float) = shader.setFloatUniform(name, x, y, z)
@@ -45,9 +50,12 @@ actual class GlassShaderProgram actual constructor(source: String) {
         height: Float,
         blend: GlassBlend,
     ) {
-        paint.xfermode = when (blend) {
-            GlassBlend.LIGHTEN -> PorterDuffXfermode(PorterDuff.Mode.LIGHTEN)
-            GlassBlend.NORMAL -> null
+        if (appliedBlend != blend) {
+            paint.xfermode = when (blend) {
+                GlassBlend.LIGHTEN -> lightenXfermode
+                GlassBlend.NORMAL -> null
+            }
+            appliedBlend = blend
         }
         canvas.nativeCanvas.drawRect(0f, 0f, width, height, paint)
     }
