@@ -17,6 +17,7 @@ uniform float  uLevelScaleA;
 uniform float  uLevelScaleB;
 uniform float  uLevelScaleCoarse;
 uniform float  uBlendT;
+uniform float  uBackdropGain;
 
 uniform float  uEdgePx;
 uniform float  uEdgePow;
@@ -194,6 +195,8 @@ half4 main(float2 fragCoord) {
         refractThickness *= step(0.5, uThicknessPx);
         refractionCol = sampleLevel(texPx + refractDir.xy * refractThickness * texK);
     }
+    // 亮度增益只作用于采样色：金字塔保持按原壁纸烘焙，改亮度不必重建采样源
+    refractionCol *= uBackdropGain;
 
     float3 materialRgb;
     float edgeGate = liquidEdgeGate(x);
@@ -203,12 +206,12 @@ half4 main(float2 fragCoord) {
         float2 refractXY = 2.0 * normal.z * normal.xy;
         float3 reflectionCol = sampleLevel(
             texPx + refractXY * (uReflectOffsetPx * (1.0 - w) * texK)
-        );
+        ) * uBackdropGain;
         materialRgb = mix(refractionCol, reflectionCol, (1.0 - nmlZ) * uReflStrength * edgeGate);
         materialRgb = addLight(materialRgb, reflectionCol, (1.0 - w) * uReflLighten * edgeGate);
     }
 
-    float3 bigCol = sampleCoarse(texPx);
+    float3 bigCol = sampleCoarse(texPx) * uBackdropGain;
 
     float4 glassMaterial = processGlassColor(materialRgb, bigCol);
 

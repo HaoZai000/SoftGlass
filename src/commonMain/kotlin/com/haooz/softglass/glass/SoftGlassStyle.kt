@@ -65,6 +65,13 @@ data class SoftGlassStyle(
     val edgeLightFalloff: Float = 1f,
     val smallBlurRadius: Float = 32f,
     val bigBlurRadius: Float = 500f,
+    /**
+     * 采样后增益：只乘在金字塔采样色上，不影响倒角光照与调色。
+     *
+     * 壁纸亮度走这里而不是重烘金字塔 —— 盒式模糊是线性平均，`blur(px * g) == blur(px) * g`，
+     * 拖动亮度滑杆时每帧只改一个 uniform，采样源与程序都不用重建。
+     */
+    val backdropGain: Float = 1f,
     val debugView: Int = 0,
 ) {
     /** 照明参数按固定档位取值，不随采样源亮度变化。 */

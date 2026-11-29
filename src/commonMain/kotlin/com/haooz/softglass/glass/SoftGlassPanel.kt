@@ -158,6 +158,7 @@ private fun GlassShaderProgram.applyStyleUniforms(style: SoftGlassStyle) {
     setFloat("uAngleK", 0.5f / sqrt((1f - cosA).coerceAtLeast(1e-6f)))
     setFloat("uLightIntensity", style.lightIntensity)
     setFloat("uLightOpposite", style.lightOppositeIntensity)
+    setFloat("uBackdropGain", style.backdropGain)
     setFloat("uColorPow", style.colorPow)
     setFloat("uAlpha", style.alpha)
 }
