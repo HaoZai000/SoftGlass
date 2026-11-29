@@ -1,6 +1,6 @@
 plugins {
     id("org.jetbrains.kotlin.multiplatform") version "2.4.10"
-    id("com.android.kotlin.multiplatform.library") version "9.2.1"
+    id("com.android.kotlin.multiplatform.library") version "9.4.0"
     id("org.jetbrains.compose") version "1.12.0"
     id("org.jetbrains.kotlin.plugin.compose") version "2.4.10"
     `maven-publish`
@@ -17,8 +17,7 @@ kotlin {
     }
     jvm()
 
-    // iOS 默认参与构建：发布出去的制品要覆盖三端。只想编 Android / JVM 时传
-    // -Psoftglass.ios=false 跳过 Kotlin/Native 工具链下载。
+    // 默认包含 iOS；只编 Android / JVM 时传 -Psoftglass.ios=false。
     val enableIos = (project.findProperty("softglass.ios") as? String)?.toBoolean() ?: true
     if (enableIos) {
         iosArm64()
@@ -38,7 +37,8 @@ kotlin {
         jvmTest.dependencies {
             implementation(compose.desktop.currentOs)
         }
-        // jvm 与 iOS 共用 Skiko 后端
+
+        // jvm 与 iOS 共用 Skiko 后端。
         val skikoMain by creating {
             dependsOn(commonMain.get())
         }
@@ -52,11 +52,8 @@ kotlin {
     }
 }
 
-/**
- * 各 target 的 publication 由 KMP / AGP 自动注册，这里只补 POM 元数据。
- *
- * 本地验证：./gradlew publishToMavenLocal
- */
+// 各 target 的 publication 由 KMP / AGP 注册，这里只补 POM。
+// 本地验证：./gradlew publishToMavenLocal
 publishing {
     publications.withType<MavenPublication>().configureEach {
         pom {
