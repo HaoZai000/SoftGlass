@@ -1,7 +1,10 @@
 package com.haooz.softglass.glass
 
+import androidx.compose.ui.geometry.Size
 import com.haooz.softglass.GlassEnvironment
 import com.haooz.softglass.platform.GlassRuntimeShader
+import com.haooz.softglass.shape.G2CapsuleField
+import com.haooz.softglass.shape.G2CornerField
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.pow
@@ -19,11 +22,10 @@ internal fun smooth5Vertical(x: Float): Float {
 }
 
 /**
- * 折射带能用的最大深度（占 `edgeWidth` 的比例），即 shader 里 `inner` 的切换点。
+ * 折射带允许的最大深度（占 `edgeWidth` 的比例），即 shader 中 `inner` 的切换点。
  *
- * `inner` 的判定是 `pow(1 - circle, edgePow) <= 1e-6`，edgePow = 4 时约在 x = 0.564，
- * 比代码里写死的 0.85 早得多。液态折射带一旦越过这里，位移还没收到 0 就被切到
- * 内区分支，会在边界留下「折射突然消失」的硬边，所以带高必须卡在这个距离以内。
+ * `inner` 判定为 `pow(1 - circle, edgePow) <= 1e-6`，edgePow = 4 时约 x = 0.564。
+ * 液态带越过此点会被切到内区分支，边界留下折射硬边，带高须卡在此距离内。
  */
 internal fun liquidBandLimitRatio(edgePow: Float): Float {
     val exponent = -6.0 / edgePow.coerceAtLeast(0.05f).toDouble()
@@ -60,14 +62,29 @@ fun GlassRuntimeShader.applySoftGlass(
     setFloatUniform("uSize", width, height)
     setFloatUniform("uShapeRect", shapeLeft, shapeTop, shapeRight, shapeBottom)
     val r = (radiusPx ?: half).coerceIn(0f, half)
-    setFloatUniform("uCornerRadii", r, r, r, r)
+    val shapeW = shapeRight - shapeLeft
+    val shapeH = shapeBottom - shapeTop
+    // 角部控制点与裁剪 Path 同源，shader 只读这组数，不自带圆角定义
+    setFloatUniform("uCapsule", if (isCapsule(r, shapeW, shapeH)) 1f else 0f)
+    val geom = G2CornerField.of(r, Size(shapeW, shapeH))
+    setFloatUniform("uExt", geom.extentUniform)
+    setFloatUniform("uBezA", geom.bezierAUniform)
+    setFloatUniform("uBezB", geom.bezierBUniform)
+    setFloatUniform("uEnds", geom.endsUniform)
+    setFloatUniform("uArc", geom.arcUniform)
+    val cap = G2CapsuleField.of(shapeW, shapeH)
+    setFloatUniform("uCapEdge", cap.edgeUniform)
+    setFloatUniform("uCapR", cap.radiusUniform)
+    setFloatUniform("uCapAxis", cap.axisUniform)
+    setFloatUniform("uCapBez", cap.bezierUniform)
+    setFloatUniform("uCapA", cap.arcStartUniform)
 
     setFloatUniform("uEdgePx", edgePx)
     setFloatUniform("uEdgePow", style.edgePow)
     setFloatUniform("uInvEdgePow", 1f / style.edgePow.coerceAtLeast(0.05f))
     setFloatUniform("uThicknessPx", style.thickness * style.refractionScale)
     setFloatUniform("uReflectOffsetPx", if (refractionOn) style.reflectOffset else 0f)
-    // 液态玻璃：只换折射的位移场；lens 是 dp 口径，按 density 换成屏幕 px，带高封顶在 inner 边界内
+    // 液态玻璃只替换折射位移场；lens 以 dp 计，按 density 换算 px，带高封顶在 inner 边界内
     val lens = style.liquidLens
     val liquidOn = style.liquidRefraction && refractionOn
     val liquidInnerX = liquidBandLimitRatio(style.edgePow)

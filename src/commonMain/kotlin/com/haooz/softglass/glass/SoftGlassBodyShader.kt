@@ -3,7 +3,6 @@ package com.haooz.softglass.glass
 /** 静态壁纸路径的主体 shader：几何 SDF + 金字塔采样 + 调色 + 倒角剖面与光照。 */
 val SOFT_GLASS_BODY_SHADER = GLASS_SDF + GLASS_LIQUID + """
 uniform float2 uSize;
-uniform float4 uCornerRadii;
 uniform float2 uOrigin;
 
 uniform shader uWallpaperA;
@@ -119,8 +118,8 @@ float4 processLighting(float4 color, float3 normal, float x, float falloffEnd) {
 }
 
 // 液态折射：偏移先换算到金字塔 texel 空间；色散权重与参考实现逐项一致。
-float3 sampleLiquid(float2 texPx, float texK, float2 p, float2 halfSize, float cornerR, float sd) {
-    float2 offset = liquidRefractOffset(p, halfSize, cornerR, sd) * texK;
+float3 sampleLiquid(float2 texPx, float texK, float2 p, float2 halfSize, float2 nrm, float sd) {
+    float2 offset = liquidRefractOffset(p, nrm, sd) * texK;
     float2 base = texPx + offset;
     if (uLiquidDispersion <= 0.0) { return sampleLevel(base); }
 
@@ -146,8 +145,8 @@ float3 sampleLiquid(float2 texPx, float texK, float2 p, float2 halfSize, float c
 half4 main(float2 fragCoord) {
     float2 halfSize = uSize * 0.5;
     float2 p = fragCoord - halfSize;
-    float cornerR = min(radiusAt(p, uCornerRadii), min(halfSize.x, halfSize.y));
-    float sd = sdRoundRect(p, halfSize, cornerR);
+    float2 nrm;
+    float sd = glassSd(p, halfSize, uEdgePx + 2.0, nrm);
     if (sd > 0.0) { return half4(0.0); }
 
     float x = clamp(-sd / max(uEdgePx, 1e-3), 0.0, 1.0);
@@ -165,7 +164,7 @@ half4 main(float2 fragCoord) {
 
     float finalAlpha = inner ? 1.0 : smoothstep(0.0, uNmlZAAThreshold, nmlZ);
 
-    float2 nxy = inner ? float2(0.0) : roundRectGrad(p, halfSize, cornerR) * g;
+    float2 nxy = inner ? float2(0.0) : nrm * g;
     float3 normal = inner
         ? float3(0.0, 0.0, 1.0)
         : normalize(float3(nxy.x, nxy.y, 1.0));
@@ -187,7 +186,7 @@ half4 main(float2 fragCoord) {
     if (inner) {
         refractionCol = sampleLevel(texPx);
     } else if (uLiquid > 0.5) {
-        refractionCol = sampleLiquid(texPx, texK, p, halfSize, cornerR, sd);
+        refractionCol = sampleLiquid(texPx, texK, p, halfSize, nrm, sd);
     } else {
         float ior = uIOR + 0.2 * uHit;
         float3 refractDir = miRefract(float3(0.0, 0.0, -1.0), normal, 1.0 / ior);

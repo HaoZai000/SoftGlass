@@ -1,16 +1,74 @@
 package com.haooz.softglass.glass
 
-import com.haooz.softglass.shape.SdfG2Corner
-
-internal val GLASS_SDF = SdfG2Corner.shaderSource
+import com.haooz.softglass.shape.G2CapsuleField
+import com.haooz.softglass.shape.G2CornerField
+import com.haooz.softglass.shape.G2SdfCommon
 
 /**
- * 液态玻璃折射位移场（移植自 AndroidLiquidGlass 的 `RoundedRectRefractionShaderString`）：
- * 沿圆角矩形 SDF 梯度向内采样，剖面 `1 - sqrt(1 - t²)`（越靠外位移越大、带尾导数为 0），
- * 梯度半径放宽到 1.5r 并叠径向项以消除圆角切点曲率跳变；倒角法线、方向光、反射、调色仍走柔光那套。
+ * 玻璃光学的几何基座：与裁剪 Path 同一套 G2 角部场。
  *
- * 硬切位置 `uLiquidInnerX`（edgePow = 4 时约 0.564×edgeWidth）是兼容红线：折射带高须卡在其内，
- * 边光 / 反射须在到达前由 `liquidEdgeGate` 收到 0，否则内区边界会留下折射硬边。
+ * 轮廓、倒角带宽度、法线与液态折射位移均读此场。
+ * 角部以外取直边解析解，角部方框内求解贝塞尔最近点。
+ */
+internal val GLASS_SDF = """
+uniform float2 uExt;
+uniform float4 uBezA;
+uniform float4 uBezB;
+uniform float4 uEnds;
+uniform float4 uArc;
+uniform float uCapsule;
+uniform float uCapEdge;
+uniform float4 uCapBez;
+uniform float2 uCapA;
+uniform float uCapR;
+uniform float uCapAxis;
+""" + G2SdfCommon.HELPERS_GLSL + G2CornerField.SDF_GLSL + G2CapsuleField.SDF_GLSL + """
+/**
+ * 世界坐标下的有符号距离（外正内负）与外法线。
+ *
+ * 角部局部系里两个轴都朝形状内部，所以在折回世界系时方向要按 `p` 的象限翻两次。
+ * `reach` 之外的像素离角部至少这么远，直边解析解就是精确值。
+ *
+ * 半径吃掉短边一半时形状走胶囊拓扑：端头是「肩部贝塞尔 + 90° 圆弧 + 对称肩部」，
+ * 单角场表达不了，改走 [G2CapsuleField] 的端头场（长轴竖直时把 x / y 换过来）。
+ */
+float glassSd(float2 p, float2 halfSize, float reach, out float2 nrm) {
+    if (uCapsule > 0.5) {
+        bool vert = uCapAxis > 0.5;
+        float2 ps = vert ? p.yx : p;
+        float2 hs = vert ? halfSize.yx : halfSize;
+        // 折叠系：x 指向形状内部（越靠端头越负）、y 朝外为正
+        float2 q = float2(hs.x - uCapR - abs(ps.x), abs(ps.y));
+        float2 ln;
+        float sd = capsuleEndSd(q, ln);
+        // 两个轴相对 `p` 的朝向相反：x 是折反的（∂q.x/∂p.x = -sign），y 是折正的，
+        // 所以 x 要翻、y 不翻。写反了端头整片背光，高光会跳到光源的对角。
+        float2 n = float2(ps.x < 0.0 ? ln.x : -ln.x, ps.y < 0.0 ? -ln.y : ln.y);
+        nrm = vert ? n.yx : n;
+        return sd;
+    }
+    float2 ab = halfSize - abs(p);
+    if (ab.x > uExt.x + reach) {
+        nrm = float2(0.0, p.y < 0.0 ? -1.0 : 1.0);
+        return -ab.y;
+    }
+    if (ab.y > uExt.y + reach) {
+        nrm = float2(p.x < 0.0 ? -1.0 : 1.0, 0.0);
+        return -ab.x;
+    }
+    float2 ln;
+    float sd = g2CornerSd(ab, ln);
+    nrm = float2(p.x < 0.0 ? ln.x : -ln.x, p.y < 0.0 ? ln.y : -ln.y);
+    return sd;
+}
+"""
+
+/**
+ * 液态玻璃折射位移场：沿外法线向内采样，剖面 `1 - sqrt(1 - t²)`。
+ *
+ * 法线取自精确 G2 场，曲率连续，无需放宽梯度半径补偿。
+ * 硬切位置 `uLiquidInnerX`（edgePow = 4 时约 0.564×edgeWidth）内折射带高须卡在其内，
+ * 边光 / 反射须由 `liquidEdgeGate` 收到 0，以免内区边界出现折射硬边。
  */
 internal val GLASS_LIQUID = """
 uniform float uLiquid;
@@ -33,13 +91,11 @@ float liquidEdgeGate(float x) {
 }
 
 // 位移为负 = 往形状内部采样：边缘的内容被「压」进来，形成凸透镜的挤压感。
-float2 liquidRefractOffset(float2 p, float2 halfSize, float cornerR, float sd) {
+float2 liquidRefractOffset(float2 p, float2 nrm, float sd) {
     float band = clamp(-sd / max(uLiquidHeightPx, 1e-3), 0.0, 1.0);
     float amount = -liquidCircleMap(1.0 - band) * uLiquidAmountPx;
-    float gradR = min(cornerR * 1.5, min(halfSize.x, halfSize.y));
-    float2 grad = roundRectGrad(p, halfSize, gradR);
     float2 radial = p / max(length(p), 1e-3);
-    float2 dir = grad + uLiquidDepth * radial;
+    float2 dir = nrm + uLiquidDepth * radial;
     return amount * dir / max(length(dir), 1e-4);
 }
 """

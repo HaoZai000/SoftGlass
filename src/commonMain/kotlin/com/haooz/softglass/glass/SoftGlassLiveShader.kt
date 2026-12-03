@@ -5,7 +5,6 @@ val SOFT_GLASS_LIVE_SHADER = GLASS_SDF + GLASS_LIQUID + """
 uniform shader content;
 
 uniform float2 uSize;
-uniform float4 uCornerRadii;
 uniform float4 uShapeRect;
 
 uniform float  uEdgePx;
@@ -58,8 +57,7 @@ float3 sampleContent(float2 p) {
     return sampleContentRGBA(p).rgb;
 }
 
-// 大模糊底：控件脚下只有一张内容，用一对对角采样近似圆盘平均。
-// 内容本来就被 blur 过，两次采样足够代表大范围平均色，比原来 4 次省一半纹理读取。
+// 大模糊底：用两次对角采样近似圆盘平均；内容已模糊，足以代表大范围平均色。
 float3 contentBig(float2 p, float3 center) {
     float r = min(uSize.x, uSize.y) * 0.42;
     float3 sum = center;
@@ -126,8 +124,8 @@ float4 processLighting(float4 color, float3 normal, float x, float falloffEnd) {
 }
 
 // 液态折射：直接在屏幕 px 里位移采样脚下内容；色散权重与参考实现逐项一致。
-float3 sampleLiquidContent(float2 baseCoord, float2 p, float2 halfSize, float cornerR, float sd) {
-    float2 offset = liquidRefractOffset(p, halfSize, cornerR, sd);
+float3 sampleLiquidContent(float2 baseCoord, float2 p, float2 halfSize, float2 nrm, float sd) {
+    float2 offset = liquidRefractOffset(p, nrm, sd);
     float2 base = baseCoord + offset;
     if (uLiquidDispersion <= 0.0) { return sampleContent(base); }
 
@@ -152,8 +150,8 @@ half4 main(float2 fragCoord) {
     float2 shapeSize = max(uShapeRect.zw - uShapeRect.xy, float2(1.0));
     float2 halfSize = shapeSize * 0.5;
     float2 p = fragCoord - (uShapeRect.xy + uShapeRect.zw) * 0.5;
-    float cornerR = min(radiusAt(p, uCornerRadii), min(halfSize.x, halfSize.y));
-    float sd = sdRoundRect(p, halfSize, cornerR);
+    float2 nrm;
+    float sd = glassSd(p, halfSize, uEdgePx + 2.0, nrm);
     if (sd > 0.0) { return half4(0.0); }
 
     float x = clamp(-sd / max(uEdgePx, 1e-3), 0.0, 1.0);
@@ -171,7 +169,7 @@ half4 main(float2 fragCoord) {
 
     float finalAlpha = inner ? 1.0 : smoothstep(0.0, uNmlZAAThreshold, nmlZ);
 
-    float2 nxy = inner ? float2(0.0) : roundRectGrad(p, halfSize, cornerR) * g;
+    float2 nxy = inner ? float2(0.0) : nrm * g;
     float3 normal = inner
         ? float3(0.0, 0.0, 1.0)
         : normalize(float3(nxy.x, nxy.y, 1.0));
@@ -186,7 +184,7 @@ half4 main(float2 fragCoord) {
     if (inner) {
         refractionCol = centerSample.rgb;
     } else if (uLiquid > 0.5) {
-        refractionCol = sampleLiquidContent(fragCoord, p, halfSize, cornerR, sd);
+        refractionCol = sampleLiquidContent(fragCoord, p, halfSize, nrm, sd);
     } else {
         float3 refractDir = miRefract(float3(0.0, 0.0, -1.0), normal, 1.0 / uIOR);
         float refractThickness = mix((uThicknessPx - uEdgePx) * 2.0, uThicknessPx * 2.0, w);

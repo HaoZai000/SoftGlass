@@ -3,22 +3,25 @@ package com.haooz.softglass.glass
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.IntSize
 import com.haooz.softglass.platform.GlassBlend
 import com.haooz.softglass.platform.GlassShaderProgram
+import com.haooz.softglass.shape.G2CapsuleField
+import com.haooz.softglass.shape.G2CornerField
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /**
- * 已编译程序 + 上一次灌入的 uniform 快照。
+ * 已编译程序及其上次灌入的 uniform 快照。
  *
- * 按采样源（[keyBackdrop]）分槽，不按尺寸分：程序只由 SkSL 源码决定，尺寸与圆角
- * 是逐绘制 uniform。同一页面的所有面板共用一份程序。
+ * 按采样源（[keyBackdrop]）分槽：程序只由 SkSL 源码决定，尺寸与圆角是逐绘制 uniform，
+ * 同一页面的所有面板共用一份程序。
  */
 private class SoftGlassProgramSlot(val keyBackdrop: SoftGlassBackdrop) {
     val program: GlassShaderProgram = GlassShaderProgram(SOFT_GLASS_BODY_SHADER)
@@ -32,14 +35,8 @@ private class SoftGlassProgramSlot(val keyBackdrop: SoftGlassBackdrop) {
 /**
  * 按采样源共享已编译程序。
  *
- * 早先按 `(宽, 高, 圆角)` 分键缓存，可是尺寸 / 圆角本来就是逐绘制的 uniform，
- * 程序与它们无关。键里带尺寸的代价是：任何「尺寸在动画中变化」的面板（拖拽落点
- * 高亮的弹簧、展开动效）每帧都取不到缓存 → 每帧编译一次 SkSL；而且 FIFO 淘汰会
- * 把整页卡片已编译的程序一起挤掉，动画结束后再集体重编译一轮。
- *
- * 现在尺寸 / 圆角走 [applySizeAndRadius] 逐帧写入。分槽键用采样源的**引用**：
- * 一个页面/一层浮层只有一份采样源，所以既不会跨页互相覆盖 uniform，也不会在
- * 动画期间新增槽位。
+ * 尺寸 / 圆角由 [applySizeAndRadius] 逐绘制写入，不参与分槽。分槽键取采样源的引用：
+ * 每页只有一份采样源，跨页不覆盖 uniform，动画期间也不新增槽位。
  */
 private object SoftGlassPrograms {
     private const val MAX_SLOTS = 4
@@ -49,7 +46,7 @@ private object SoftGlassPrograms {
     fun obtain(backdrop: SoftGlassBackdrop): SoftGlassProgramSlot? {
         if (unavailable) return null
         slots.firstOrNull { it.keyBackdrop === backdrop }?.let {
-            // 命中时挪到末尾：策略上等价 LRU，避免活跃页面被新页面挤掉
+            // 命中挪到末尾，等价 LRU，避免活跃页面被新页面挤掉
             slots.remove(it)
             slots.add(it)
             return it
@@ -100,7 +97,7 @@ fun Modifier.softGlass(
         val levels = surfaceBackdrop.levelPair(style.smallBlurRadius * texMap[0])
         val o = origin()
 
-        // 逐绘制写入：面板尺寸/圆角随动画变化也不会引起任何重编译
+        // 逐绘制写入：尺寸/圆角随动画变化不触发重编译
         slot.program.applySizeAndRadius(sizePx, glassRadius)
 
         if (slot.appliedStyle != style ||
@@ -135,16 +132,38 @@ fun Modifier.softGlass(
 /**
  * 逐绘制写入的几何 uniform。
  *
- * 单独拆出来是这套缓存能退化成单份程序的前提：尺寸与圆角随动画变化时只需重写
- * 这几个值，不必重新编译着色器。
+ * 尺寸与圆角随动画变化时只重写这些值，无需重编译着色器。
+ * 角部控制点由 [G2CornerField] 按 `radiusPx` 与面板尺寸算出，与裁剪 Path 同源。
  */
 private fun GlassShaderProgram.applySizeAndRadius(
     panelSize: IntSize,
     radiusPx: Float,
 ) {
-    setFloat2("uSize", panelSize.width.toFloat(), panelSize.height.toFloat())
-    setFloat4("uCornerRadii", radiusPx, radiusPx, radiusPx, radiusPx)
+    val w = panelSize.width.toFloat()
+    val h = panelSize.height.toFloat()
+    setFloat2("uSize", w, h)
+    setFloat("uCapsule", if (isCapsule(radiusPx, w, h)) 1f else 0f)
+    val geom = G2CornerField.of(radiusPx, Size(w, h))
+    setFloat2("uExt", geom.extentH.toFloat(), geom.extentV.toFloat())
+    geom.bezierAUniform.let { setFloat4("uBezA", it[0], it[1], it[2], it[3]) }
+    geom.bezierBUniform.let { setFloat4("uBezB", it[0], it[1], it[2], it[3]) }
+    geom.endsUniform.let { setFloat4("uEnds", it[0], it[1], it[2], it[3]) }
+    geom.arcUniform.let { setFloat4("uArc", it[0], it[1], it[2], it[3]) }
+    // 胶囊端头：同一套剖面参数给出「肩部贝塞尔 + 90° 圆弧」，非半圆近似
+    val cap = G2CapsuleField.of(w, h)
+    setFloat("uCapEdge", cap.edgeUniform)
+    setFloat("uCapR", cap.radiusUniform)
+    setFloat("uCapAxis", cap.axisUniform)
+    cap.bezierUniform.let { setFloat4("uCapBez", it[0], it[1], it[2], it[3]) }
+    cap.arcStartUniform.let { setFloat2("uCapA", it[0], it[1]) }
 }
+
+/**
+ * 半径吃掉短边一半时走胶囊拓扑（见 [Continuity.createRoundedRectanglePathSegments]），
+ * 端头不是四个角，光学层改用 [G2CapsuleField] 的端头场。
+ */
+internal fun isCapsule(radiusPx: Float, width: Float, height: Float): Boolean =
+    radiusPx > 0f && radiusPx * 2f >= minOf(width, height) - 0.01f
 
 /** 样式派生的 uniform；只在样式对象变化时重灌。 */
 private fun GlassShaderProgram.applyStyleUniforms(style: SoftGlassStyle) {
@@ -200,7 +219,7 @@ private fun GlassShaderProgram.applyBodyUniforms(
     setFloat("uEdgePow", style.edgePow.coerceAtLeast(0.05f))
     setFloat("uThicknessPx", style.thickness * refractionScale)
     setFloat("uReflectOffsetPx", if (refractionScale > 0f) style.reflectOffset else 0f)
-    // 液态玻璃：只换折射的位移场；lens 是 dp 口径，按 density 换成屏幕 px，带高封顶在 inner 边界内
+    // 液态玻璃只替换折射位移场；lens 以 dp 计，按 density 换算 px，带高封顶在 inner 边界内
     val lens = style.liquidLens
     val liquidOn = style.liquidRefraction && refractionScale > 0f
     val liquidInnerX = liquidBandLimitRatio(style.edgePow)

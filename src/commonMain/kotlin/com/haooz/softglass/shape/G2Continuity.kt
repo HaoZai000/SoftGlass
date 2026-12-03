@@ -6,7 +6,7 @@ import kotlin.math.cos
 import kotlin.math.min
 import kotlin.math.sin
 
-/** 全应用默认圆角：圆弧 + 两段三次贝塞尔，曲率 G2 连续。 */
+/** 默认圆角：圆弧 + 两段三次贝塞尔，G2 曲率连续。 */
 @Immutable
 data class G2Continuity(
     val profile: G2Profile = G2Profile.RoundedRectangle,
@@ -63,15 +63,6 @@ data class G2Continuity(
         val offsetBLH = -bottomLeft * extFracBLH
         val offsetBLV = -bottomLeft * extFracBLV
 
-        val bezKScaleTLV = lerp(capsuleProfile.bezierCurvatureScale, profile.bezierCurvatureScale, ratioTLV)
-        val bezKScaleTLH = lerp(capsuleProfile.bezierCurvatureScale, profile.bezierCurvatureScale, ratioTLH)
-        val bezKScaleTRH = lerp(capsuleProfile.bezierCurvatureScale, profile.bezierCurvatureScale, ratioTRH)
-        val bezKScaleTRV = lerp(capsuleProfile.bezierCurvatureScale, profile.bezierCurvatureScale, ratioTRV)
-        val bezKScaleBRV = lerp(capsuleProfile.bezierCurvatureScale, profile.bezierCurvatureScale, ratioBRV)
-        val bezKScaleBRH = lerp(capsuleProfile.bezierCurvatureScale, profile.bezierCurvatureScale, ratioBRH)
-        val bezKScaleBLH = lerp(capsuleProfile.bezierCurvatureScale, profile.bezierCurvatureScale, ratioBLH)
-        val bezKScaleBLV = lerp(capsuleProfile.bezierCurvatureScale, profile.bezierCurvatureScale, ratioBLV)
-
         val arcFracTL = lerp(capsuleProfile.arcFraction, profile.arcFraction, ratioTL)
         val arcFracTR = lerp(capsuleProfile.arcFraction, profile.arcFraction, ratioTR)
         val arcFracBR = lerp(capsuleProfile.arcFraction, profile.arcFraction, ratioBR)
@@ -82,14 +73,16 @@ data class G2Continuity(
         val arcKScaleBR = 1.0 + (profile.arcCurvatureScale - 1.0) * ratioBR
         val arcKScaleBL = 1.0 + (profile.arcCurvatureScale - 1.0) * ratioBL
 
-        val bezierTLV = G2Profile(extFracTLV, arcFracTL, bezKScaleTLV, arcKScaleTL).baseBezier
-        val bezierTLH = G2Profile(extFracTLH, arcFracTL, bezKScaleTLH, arcKScaleTL).baseBezier
-        val bezierTRH = G2Profile(extFracTRH, arcFracTR, bezKScaleTRH, arcKScaleTR).baseBezier
-        val bezierTRV = G2Profile(extFracTRV, arcFracTR, bezKScaleTRV, arcKScaleTR).baseBezier
-        val bezierBRV = G2Profile(extFracBRV, arcFracBR, bezKScaleBRV, arcKScaleBR).baseBezier
-        val bezierBRH = G2Profile(extFracBRH, arcFracBR, bezKScaleBRH, arcKScaleBR).baseBezier
-        val bezierBLH = G2Profile(extFracBLH, arcFracBL, bezKScaleBLH, arcKScaleBL).baseBezier
-        val bezierBLV = G2Profile(extFracBLV, arcFracBL, bezKScaleBLV, arcKScaleBL).baseBezier
+        // 同一角两条肩部的终点曲率须等于所接圆弧的曲率，不能按各自一侧的比例分开计算，
+        // 否则交界处出现曲率跳变。
+        val bezierTLV = G2Profile(extFracTLV, arcFracTL, arcKScaleTL, arcKScaleTL).baseBezier
+        val bezierTLH = G2Profile(extFracTLH, arcFracTL, arcKScaleTL, arcKScaleTL).baseBezier
+        val bezierTRH = G2Profile(extFracTRH, arcFracTR, arcKScaleTR, arcKScaleTR).baseBezier
+        val bezierTRV = G2Profile(extFracTRV, arcFracTR, arcKScaleTR, arcKScaleTR).baseBezier
+        val bezierBRV = G2Profile(extFracBRV, arcFracBR, arcKScaleBR, arcKScaleBR).baseBezier
+        val bezierBRH = G2Profile(extFracBRH, arcFracBR, arcKScaleBR, arcKScaleBR).baseBezier
+        val bezierBLH = G2Profile(extFracBLH, arcFracBL, arcKScaleBL, arcKScaleBL).baseBezier
+        val bezierBLV = G2Profile(extFracBLV, arcFracBL, arcKScaleBL, arcKScaleBL).baseBezier
 
         return buildPathSegments {
             var x = 0.0
@@ -220,9 +213,10 @@ data class G2Continuity(
         val ratioH = ((width * 0.5 / radius - 1.0) / capsuleProfile.extendedFraction).coerceIn(0.0, 1.0)
         val extFracH = capsuleProfile.extendedFraction * ratioH
         val offsetH = -radius * extFracH
-        val bezKScaleH = lerp(capsuleProfile.bezierCurvatureScale, profile.bezierCurvatureScale, ratioH)
+        // 端头圆弧按 1/radius 画（arcCurvatureScale = 1），肩部贝塞尔须收在同一曲率上，
+        // 否则弧与贝塞尔交界出现曲率跳变。
         val arcFrac = capsuleProfile.arcFraction
-        val bezierH = G2Profile(extFracH, arcFrac, bezKScaleH, 1.0).baseBezier * radius
+        val bezierH = G2Profile(extFracH, arcFrac, capsuleProfile.bezierCurvatureScale, 1.0).baseBezier * radius
 
         val arcRad = PI * 0.5 * arcFrac
         val bezRad = (PI * 0.5 - arcRad) * 0.5
@@ -282,9 +276,8 @@ data class G2Continuity(
         val ratioV = ((height * 0.5 / radius - 1.0) / capsuleProfile.extendedFraction).coerceIn(0.0, 1.0)
         val extFracV = capsuleProfile.extendedFraction * ratioV
         val offsetV = -radius * extFracV
-        val bezKScaleV = lerp(capsuleProfile.bezierCurvatureScale, profile.bezierCurvatureScale, ratioV)
         val arcFrac = capsuleProfile.arcFraction
-        val bezierV = G2Profile(extFracV, arcFrac, bezKScaleV, 1.0).baseBezier * radius
+        val bezierV = G2Profile(extFracV, arcFrac, capsuleProfile.bezierCurvatureScale, 1.0).baseBezier * radius
 
         val arcRad = PI * 0.5 * arcFrac
         val bezRad = (PI * 0.5 - arcRad) * 0.5
