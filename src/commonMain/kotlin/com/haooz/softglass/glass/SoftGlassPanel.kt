@@ -3,7 +3,6 @@ package com.haooz.softglass.glass
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.unit.Density
@@ -12,6 +11,7 @@ import com.haooz.softglass.platform.GlassBlend
 import com.haooz.softglass.platform.GlassShaderProgram
 import com.haooz.softglass.shape.G2CapsuleField
 import com.haooz.softglass.shape.G2CornerField
+import com.haooz.softglass.shape.G2FieldCache
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.roundToInt
@@ -143,14 +143,14 @@ private fun GlassShaderProgram.applySizeAndRadius(
     val h = panelSize.height.toFloat()
     setFloat2("uSize", w, h)
     setFloat("uCapsule", if (isCapsule(radiusPx, w, h)) 1f else 0f)
-    val geom = G2CornerField.of(radiusPx, Size(w, h))
+    val geom = G2FieldCache.corner(radiusPx, w, h)
     setFloat2("uExt", geom.extentH.toFloat(), geom.extentV.toFloat())
     geom.bezierAUniform.let { setFloat4("uBezA", it[0], it[1], it[2], it[3]) }
     geom.bezierBUniform.let { setFloat4("uBezB", it[0], it[1], it[2], it[3]) }
     geom.endsUniform.let { setFloat4("uEnds", it[0], it[1], it[2], it[3]) }
     geom.arcUniform.let { setFloat4("uArc", it[0], it[1], it[2], it[3]) }
     // 胶囊端头：同一套剖面参数给出「肩部贝塞尔 + 90° 圆弧」，非半圆近似
-    val cap = G2CapsuleField.of(w, h)
+    val cap = G2FieldCache.capsule(w, h)
     setFloat("uCapEdge", cap.edgeUniform)
     setFloat("uCapR", cap.radiusUniform)
     setFloat("uCapAxis", cap.axisUniform)

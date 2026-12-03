@@ -1,10 +1,8 @@
 package com.haooz.softglass.glass
 
-import androidx.compose.ui.geometry.Size
 import com.haooz.softglass.GlassEnvironment
 import com.haooz.softglass.platform.GlassRuntimeShader
-import com.haooz.softglass.shape.G2CapsuleField
-import com.haooz.softglass.shape.G2CornerField
+import com.haooz.softglass.shape.G2FieldCache
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.pow
@@ -66,13 +64,13 @@ fun GlassRuntimeShader.applySoftGlass(
     val shapeH = shapeBottom - shapeTop
     // 角部控制点与裁剪 Path 同源，shader 只读这组数，不自带圆角定义
     setFloatUniform("uCapsule", if (isCapsule(r, shapeW, shapeH)) 1f else 0f)
-    val geom = G2CornerField.of(r, Size(shapeW, shapeH))
+    val geom = G2FieldCache.corner(r, shapeW, shapeH)
     setFloatUniform("uExt", geom.extentUniform)
     setFloatUniform("uBezA", geom.bezierAUniform)
     setFloatUniform("uBezB", geom.bezierBUniform)
     setFloatUniform("uEnds", geom.endsUniform)
     setFloatUniform("uArc", geom.arcUniform)
-    val cap = G2CapsuleField.of(shapeW, shapeH)
+    val cap = G2FieldCache.capsule(shapeW, shapeH)
     setFloatUniform("uCapEdge", cap.edgeUniform)
     setFloatUniform("uCapR", cap.radiusUniform)
     setFloatUniform("uCapAxis", cap.axisUniform)

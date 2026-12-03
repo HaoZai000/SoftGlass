@@ -90,6 +90,11 @@ fun prepareSoftGlassBackdrop(wallpaper: ImageBitmap): SoftGlassBackdrop? {
 /** 内置实现：逐级 1/2 降采样 + 三次盒式模糊，返回每级像素（含第 0 级）。 */
 private fun buildPyramidKotlin(pixels: IntArray, width: Int, height: Int): Array<IntArray> {
     val levels = arrayOfNulls<IntArray>(LEVEL_COUNT)
+    // 盒式模糊的中间缓冲只服务第 1 级起的层级，按其中最大的第 1 级分配一次后逐级复用，
+    // 免掉每级新建一个 IntArray（原始实现共 6 次分配、约 1.4MB 清零）
+    val scratch = IntArray(
+        ((width / 2).coerceAtLeast(1) * (height / 2).coerceAtLeast(1)).coerceAtLeast(1),
+    )
     var current = pixels
     var w = width
     var h = height
@@ -104,7 +109,7 @@ private fun buildPyramidKotlin(pixels: IntArray, width: Int, height: Int): Array
         current = downsample2x(current, w, h, nextW, nextH)
         w = nextW
         h = nextH
-        boxBlurTriple(current, w, h, LEVEL_BLUR_RADIUS)
+        boxBlurTriple(current, w, h, LEVEL_BLUR_RADIUS, scratch)
         levels[i] = current
     }
     return levels.requireNoNulls()
@@ -228,12 +233,17 @@ private fun downsample2x(
     return out
 }
 
-private fun boxBlurTriple(pixels: IntArray, width: Int, height: Int, radius: Int) {
+private fun boxBlurTriple(
+    pixels: IntArray,
+    width: Int,
+    height: Int,
+    radius: Int,
+    scratch: IntArray,
+) {
     if (radius <= 0) return
-    val tmp = IntArray(pixels.size)
     repeat(3) {
-        boxPass(pixels, tmp, width, height, radius, horizontal = true)
-        boxPass(tmp, pixels, width, height, radius, horizontal = false)
+        boxPass(pixels, scratch, width, height, radius, horizontal = true)
+        boxPass(scratch, pixels, width, height, radius, horizontal = false)
     }
 }
 
