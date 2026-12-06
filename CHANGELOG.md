@@ -1,0 +1,23 @@
+# Changelog
+
+本项目的所有重要变更都会记录在这里。版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
+
+## [0.1.5] - 2026-12-06
+
+### 新增
+
+- `SoftGlassStyle.backdropGain`：采样增益，调整壁纸亮度只更新 uniform，不重建模糊金字塔与 shader 程序。
+- `drawBackdrop(onDrawBackdrop = …)`：采样层的绘制可由调用方接管，不传时行为不变。
+
+### 调整
+
+- G2 角场拆分为公共 SDF 与圆角 / 胶囊场，玻璃与液态折射改用精确 G2 法线并覆盖胶囊端头；修正肩部贝塞尔与圆弧交界的曲率连续性。
+
+### 性能
+
+- 柔光玻璃 shader 程序缓存，金字塔模糊缓冲复用。
+- 角部 / 端头几何缓存，避免每帧重算。
+
+### 构建
+
+- 升级 Gradle 9.9.2、AGP 9.4.0。
