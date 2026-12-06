@@ -22,7 +22,7 @@ expect fun createGlassRuntimeShader(source: String): GlassRuntimeShader
 
 expect fun GlassRuntimeShader.asComposeShader(): Shader
 
-/** 进程级共享编译程序池，key 与 shader 源码一一对应。 */
+/** 进程级共享编译程序池：只按 key 命中，源码不参与比较——改了源码必须换 key。 */
 object GlassShaderRegistry {
     private val shaders = mutableMapOf<String, GlassRuntimeShader>()
 

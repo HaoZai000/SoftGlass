@@ -3,8 +3,9 @@
 Compose Multiplatform 的柔光玻璃渲染引擎：采样、折射、连续圆角几何、7 级模糊金字塔，Android / JVM / iOS 三端同一套画面。
 
 - 不依赖任何第三方模糊 / 形状 / 玻璃库，只要求 `compose.foundation` + `compose.ui`
-- 参数命名与逆向得到的 uniform 一一对应，每一档都能对回系统原值
-- 能力探测内置：没有 AGSL 走 `RenderEffect`，再没有退化为实色底，调用方不写分支
+- 参数与逆向出的 uniform 同名同义；13 档 `GlassToken` 就是系统原值表
+- 能力探测内置：没有 AGSL 就没有折射 / 方向光，没有 `RenderEffect` 就没有模糊 / 调色，
+  各算子静默跳过，调用方不用写分支（代价见第七节第 5 条）
 
 > 效果绘制部分（倒角剖面、折射位移、方向光、背景处理）基于对 HyperOS 渲染层 shader 的逆向分析，
 > 具体数值做过适配调整，不完全等同于系统原版。
@@ -15,7 +16,7 @@ Compose Multiplatform 的柔光玻璃渲染引擎：采样、折射、连续圆�
 
 | 平台 | 后端 | 最低要求 |
 |---|---|---|
-| Android | AGSL `RuntimeShader`（API 33+）；`RenderEffect`（API 31+）；更低版本退化实色 | minSdk 26 |
+| Android | AGSL `RuntimeShader`（API 33+，折射 / 方向光）；`RenderEffect`（API 31+，模糊 / 调色） | minSdk 26 |
 | JVM / Desktop | Skiko SkSL | — |
 | iOS | Skiko SkSL（Kotlin/Native，arm64 / simulatorArm64） | — |
 
@@ -31,7 +32,7 @@ dependencies {
 }
 ```
 
-JitPack 多模块坐标是 `com.github.<User>.<Repo>:<module>:<tag>`。`com.github.HaoZai000:SoftGlass` 只有聚合 POM，缺 KMP 变体元数据，KMP 工程会卡在 platform 变体匹配。
+JitPack 多模块坐标是 `com.github.<User>.<Repo>:<module>:<tag>`。`com.github.HaoZai000:SoftGlass` 只有聚合 POM，没有 KMP 的变体元数据，KMP 工程直接用它解析不到 platform 变体。
 
 ## 三、快速开始
 
@@ -48,23 +49,26 @@ import com.haooz.softglass.shape.ContinuousRoundedRectangle
 @Composable
 fun GlassCard() {
     val backdrop = rememberLayerBackdrop()
+    val shape = ContinuousRoundedRectangle(28.dp)
 
-    Box(Modifier.fillMaxSize().layerBackdrop(backdrop)) {
-        // 这一层会被录进采样源
-        Image(wallpaper, contentDescription = null, modifier = Modifier.fillMaxSize())
+    Box(Modifier.fillMaxSize()) {
+        // 被录制的那一层：玻璃必须画在它外面（自采样见第七节第 1 条）
+        Box(Modifier.matchParentSize().layerBackdrop(backdrop)) {
+            Image(wallpaper, contentDescription = null, modifier = Modifier.fillMaxSize())
+        }
 
         Box(
             Modifier
                 .size(240.dp, 120.dp)
                 .drawBackdrop(
                     backdrop = backdrop,
-                    shape = { ContinuousRoundedRectangle(28.dp) },
+                    shape = { shape },
                     effects = {
                         blur(12.dp.toPx())
                         colorControls(saturation = 1.4f)
                     },
                 )
-                .background(Color.White.copy(alpha = 0.18f))
+                .background(Color.White.copy(alpha = 0.18f), shape)
         )
     }
 }
@@ -74,14 +78,14 @@ fun GlassCard() {
 
 ## 四、渲染分解
 
-一块玻璃的观感由五层叠加而成，全部集中在 `SoftGlassStyle`：
+一块玻璃的观感由五层叠加而成，参数都收敛在 `SoftGlassStyle`（圆角与尺寸也可由布局侧传入）：
 
 | 层 | 做了什么 |
 |---|---|
-| **几何** | 连续圆角（G2 Continuity）+ SDF 倒角带；剖面固定 `smooth5_vertical`，再按 `edgePow` 收边 |
-| **折射** | 按 `refractIOR` 与 `thickness` 沿法线偏移采样，越靠边位移越大 |
+| **几何** | 连续圆角（G2 场）+ SDF 倒角带；剖面固定为 `smooth5Map(sqrt(x))` 的五次平滑，再按 `edgePow` 收束 |
+| **折射** | 用 G2 场给的外法线做 Snell 折射，位移量取决于 `refractIOR` 与 `thickness`，倒角带内越靠边越大 |
 | **方向光** | 倒角面上的高光带，随 `lightDirection` 与 `lightAngleRange` 衰减 |
-| **背景处理** | 饱和度、亮度、压暗（`darker`）、内阴影、底边提亮 |
+| **背景处理** | 压暗（`darker`）、亮度曲线、调节折射色与大模糊底各自的饱和度 / 亮度、内区混入底色（`innerColorMix` / `innerColorWhite` / `bodyDensity`）、底边提亮（`innerBottom`） |
 | **模糊** | 7 级金字塔：基准 1024 边长、2×2 降采样、三趟盒式模糊，按半径选级 |
 
 ## 五、用法
@@ -90,7 +94,7 @@ fun GlassCard() {
 
 | 来源 | 适用 |
 |---|---|
-| `rememberLayerBackdrop()` | 常规：把一个布局节点录成位图，供其外部/兄弟节点采样 |
+| `rememberLayerBackdrop()` | 常规：把一个布局节点录进 `GraphicsLayer`，供其外部 / 兄弟节点采样 |
 | `rememberCanvasBackdrop { … }` | 采样源不是 Compose 内容，而是一段自绘 |
 | `rememberCombinedBackdrop(a, b)` | 多层叠加，按顺序合成 |
 | `emptyBackdrop()` | 占位（如无壁纸），采样结果为空 |
@@ -99,9 +103,11 @@ fun GlassCard() {
 @Composable
 fun Screen() {
     val backdrop = rememberLayerBackdrop()
-    Box(Modifier.fillMaxSize().layerBackdrop(backdrop)) {
-        Content()                                  // 被录制
-        GlassBar(backdrop)                         // 采样它，必须画在同一层之外
+    Box(Modifier.fillMaxSize()) {
+        // 被录制的层
+        Box(Modifier.matchParentSize().layerBackdrop(backdrop)) { Content() }
+        // 玻璃是兄弟节点，画在录制层之外
+        GlassBar(backdrop)
     }
 }
 ```
@@ -155,7 +161,7 @@ effects = {
 }
 ```
 
-`runtimeShaderEffect` 的 `key` 是着色器程序的缓存键：同 key 同源码共用一份编译结果。不希望上层接管时，也可以直接用 `Modifier.softGlass(...)` 走壁纸金字塔路径（见第 9 节）。
+`runtimeShaderEffect` 的 `key` 是着色器程序的缓存键，**只按 key 命中**：同 key 复用同一份编译结果，第二次传入的 `shaderString` 会被忽略（改了源码就得换 key，否则跑的还是旧程序）。不希望上层接管时，也可以直接用 `Modifier.softGlass(...)` 走壁纸金字塔路径（见第 9 节）。
 
 ### 4. 投影
 
@@ -174,13 +180,13 @@ drawBackdrop(backdrop, shape, effects, shadow = { null })          // 关掉
 
 ```kotlin
 ContinuousRoundedRectangle(28.dp)                        // 四角同一半径
-ContinuousRoundedRectangle(28.dp, 12.dp, 0.dp, 0.dp)     // 逐角
+ContinuousRoundedRectangle(28.dp, 12.dp, 0.dp, 0.dp)     // 逐角：左上、右上、右下、左下
 ContinuousRoundedRectangle(percent = 50)                 // 百分比半径
 ContinuousCapsule()                                      // 连续胶囊
 ContinuousRectangle()                                    // 直角
 ```
 
-都是 `CornerBasedShape`，支持 `copy(...)`；圆角是 G2 连续性（`Continuity.Default`），不是普通圆弧。
+都是 `CornerBasedShape`，支持 `copy(...)`；圆角是 G2 连续性（`Continuity.Default`）—— 肩部三次贝塞尔接中间一段缩放圆弧、曲率连续，不是四分之一圆。
 
 ### 6. 主题与材质档
 
@@ -201,9 +207,9 @@ SoftGlassTheme(
 | 档 | 口径 |
 |---|---|
 | `SOFT`（默认） | 完整柔光：折射 + 方向光全开，模糊 6 / 面板 12 / 弹窗 12 |
-| `LIQUID` | 液态玻璃：折射换位移场（`liquidRefraction` + `LiquidLens`），调色走 `liquidClear()`，模糊压低到 4 / 8 / 8 |
+| `LIQUID` | 档位自己只把模糊压到 4 / 8 / 8。折射换位移场要调用方给 `style.liquidRefraction = true`（配 `LiquidLens`），调色改用 `style.liquidClear()` —— 这两步 `tuning()` 不做 |
 | `FROSTED` | 纯磨砂：关折射与方向光，不降底色 alpha，只留模糊 |
-| `NONE` | 全关：玻璃退化实色（`surfaceAlpha` 返回 1f），效果链关闭 |
+| `NONE` | 全关：`surfaceAlpha` 一律返回 1f（实色），导出 `glassEffectsEnabled = false` 由组件决定不再挂效果链 |
 
 档位导出的全部口径在 `GlassTuning`（`blurDp` / `panelBlurDp` / `dialogBlurDp` / `surfaceAlphaDrop*` / `refractionScale` / `edgeHighlight` / `glassEffectsEnabled`），组件只读这一份，不要在组件里散着写 if。
 
@@ -249,14 +255,14 @@ SoftGlassTheme(preset = spec, level = GlassMaterialLevel.SOFT, isDark = true) { 
 `COMMON_SMALL_REGULAR` / `COMMON_SMALL_BOLD` / `COMMON_MEDIUM_THIN_LOW` / `COMMON_MEDIUM_REGULAR_DARK` /
 `COMMON_LARGE_REGULAR` / `COMMON_LARGE_DEMIBOLD` / `TINT_PURPLE` / `TINT_BLACK_REGULAR` / `TINT_BLACK_HEAVY`
 
-每档只覆盖逆向表给出的列，其余字段从 `SoftGlassStyle()` 继承；`GlassPreset.of(token)` 等价于 `token.spec`。
+每档覆盖逆向表给出的列，另带一组固定的光照方向 / 角度范围与亮度曲线；其余字段从 `SoftGlassStyle()` 继承，`tone` 固定 `RawTone`（不再被基调改写）。`GlassPreset.of(token)` 等价于 `token.spec`。
 
 ### 9. 壁纸金字塔路径
 
 给一张壁纸就能预先生成金字塔，之后每个面板只灌 uniform、不重编译：
 
 ```kotlin
-val backdrop = prepareSoftGlassBackdrop(wallpaper) ?: return   // null 表示不支持，退实色
+val backdrop = prepareSoftGlassBackdrop(wallpaper) ?: return   // null：尺寸非法或取不到像素，自己决定怎么兜底
 
 Box(
     Modifier
@@ -264,8 +270,8 @@ Box(
             backdrop = backdrop,
             styleProvider = { style },
             density = LocalDensity.current,
-            origin = { originInTexture },   // 面板左上角在第 0 级纹理里的 texel 坐标
-            texMapProvider = { texMap },    // 屏幕 → 纹理的仿射 (kx, ky, mx, my)
+            origin = { originInWindow },   // 面板左上角在壁纸层逻辑坐标里的位置（px，与 fragCoord 同空间）
+            texMapProvider = { texMap },    // 屏幕 → 第 0 级 texel 的仿射 (kx, ky, mx, my)
             radiusPx = 28.dp.toPx(),
         )
 ) {
@@ -276,39 +282,44 @@ Box(
 | 配套函数 | 作用 |
 |---|---|
 | `wallpaperTexMap(textureW, textureH, scale, offset, screenW, screenH)` | 生成 `texMap` 四元组，已处理居中 / cover / 缩放 |
-| `untransformGlassOrigin(origin, scale, translationY, pivotX, pivotY)` | 把窗口坐标还原成壁纸层逻辑坐标（用于 `origin`） |
+| `untransformGlassOrigin(origin, scale, translationY, pivotX, pivotY)` | 把窗口坐标还原成壁纸层逻辑坐标（用于 `origin`，含祖先图层缩放与位移） |
 | `backdrop.levelPair(radiusInBaseTexels)` | 半径 → 相邻两级与混合权重 `(a, b, t)`，`softGlass` 内部就用它 |
 
 `prepareSoftGlassBackdrop` 内部是 2×2 降采样 + 三趟盒式模糊。批量构建时可挂 `SoftGlassBackdropAccelerator.pyramidBuilder`（如 Android 侧 Rust/JNI 实现）替换内置实现：返回 `null` 或级数不符自动回退；开 `verify = true` 会逐像素对比内置结果，生产环境保持关闭。
 
 ## 六、参数
 
-`SoftGlassStyle` 是全部可调量的唯一来源：
+`SoftGlassStyle` 是光学参数的唯一来源（模糊的 dp 口径、降级开关在 `GlassTuning`，圆角与尺寸由布局侧给）：
 
 | 组 | 字段 |
 |---|---|
 | 几何 | `cornerRadius`、`edgeWidth`、`edgePow`、`slopeMode`、`thickness`、`reflectOffset` |
-| 折射与反射 | `refractionScale`、`refractIOR`、`reflectionStrength`、`reflectionLighten`、`colorPow`、`liquidRefraction`、`liquidLens` |
-| 方向光 | `lightDirection`、`lightAngleRange`、`lightIntensity`、`lightOppositeIntensity`、`edgeHighlight`、`edgeLightFalloff`、`usePowGate` |
-| 颜色 | `glassColor`、`glassColorMix`、`alpha`、`unshade`、`bodyDensity`、`saturation`、`brightness`、`innerColorWhite`、`innerColorMix`、`innerBottom` |
+| 折射与反射 | `refractionScale`、`refractIOR`、`reflectionStrength`、`reflectionLighten`、`liquidRefraction`、`liquidLens` |
+| 方向光 | `lightDirection`、`lightAngleRange`、`lightIntensity`、`lightOppositeIntensity`、`edgeHighlight`、`edgeLightFalloff` |
+| 颜色 | `glassColor`、`glassColorMix`、`colorPow`、`usePowGate`、`alpha`、`unshade`、`bodyDensity`、`saturation`、`brightness`、`innerColorWhite`、`innerColorMix`、`innerBottom` |
 | 背景处理 | `darker`、`darkerColor`、`darkerRange`、`burn`、`bgColorSaturation`、`bgColorBrightness`、`luminanceValues`、`luminanceAmount`、`luminanceCurveMode` |
-| 采样 | `backdropGain`、`smallBlurRadius`、`bigBlurRadius` |
-| 按压反馈 | `pressLightCenterFall`、`pressLightCenterStrength`、`pressLightCenterPeak`、`pressRingStrength` |
+| 采样 | `backdropGain`、`smallBlurRadius`（决定选哪级）、`bigBlurRadius`（未接线，见下） |
+| 按压反馈 | `pressLightCenterFall`、`pressLightCenterStrength`、`pressLightCenterPeak`、`pressRingStrength`（均未接线，见下） |
 | 策略 | `fill`、`tone`、`hit`、`debugView` |
 
-`LiquidLens(refractionHeight = 10.dp, refractionAmount = 42.dp, depthEffect = true, chromaticAberration = 0f)` 只在液态档生效。
+> 有一批字段是**保留位**：`slopeMode`、`luminanceCurveMode`、`bigBlurRadius`、`pressLightCenter*`、`pressRingStrength`。它们跟着档位一起存、golden 测试盯着默认值，但当前两套 shader 都不读——改它们不会改画面。大模糊底色固定取金字塔最末一级（与 `bigBlurRadius` 无关），按压高光在 NexioUI 那边画，不在本库。
 
-`backdropGain` 是采样增益：调亮度只更新一个 uniform，不重建金字塔、不重编 shader —— 做「壁纸亮度滑杆」时用它，别去改 `brightness`。
+`LiquidLens(refractionHeight = 10.dp, refractionAmount = 42.dp, depthEffect = true, chromaticAberration = 0f)` 只在 `style.liquidRefraction = true`（且 `refractionScale > 0`）时生效；带高会被封顶在 `inner` 边界内。
+
+`backdropGain` 是采样增益：只乘在金字塔采样色上（含反射），不重建金字塔、不重编 shader。做「壁纸亮度滑杆」时用它，别去改 `brightness`（那会连倒角光照与调色一起变）。注意改它会让样式对象变，整组 uniform 重灌一次——仍然只是重灌，不重录、不重编译。
 
 ## 七、使用约束
 
 这五条踩过就会出画面问题：
 
-1. **采样层不能采样自己。** 玻璃节点必须画在它所采样的 `layerBackdrop` 之外。包在同一层里就是自采样，直接崩或画面全黑。
+1. **采样层不能采样自己。** 玻璃节点必须画在它所采样的 `layerBackdrop` 之外（同级兄弟或更外层）。包进被录制的那棵子树，录制时玻璃会采到正在录的这一层，画面变成自反馈的糊团或全黑；`recordLayer` 只 `runCatching` 吞异常，**不会报错**，所以症状是画面对不上而不是崩溃。
 2. **投影画在节点边界之外。** 祖先若有 `graphicsLayer { alpha }` 的进出场动画，必须设 `compositingStrategy = CompositingStrategy.ModulateAlpha`；默认 `Auto` 会走离屏合成并按 bounds 把整圈投影裁掉。
-3. **形状只有一个真相。** 可见轮廓由 G2 Path 裁剪，shader 只按标准圆弧算光学距离。不要试图让 shader 复刻 G2 曲线，也不要把胶囊换回原生 `Outline.Rounded`。
-4. **lambda 按引用比较。** `drawBackdrop` 的 `effects` / `layerBlock` / `onDrawSurface` / `onDrawBackdrop` 走引用相等：每次重组新建 lambda 会让节点每帧重录采样层、重跑采样，需要的地方用 `remember` 包住。`shape` 比较的是 lambda 产出的 `Shape` 值（`Continuous*` 实现了 `equals`），但比较时会调用一次 lambda，别在里面做重活。
-5. **能力不足时自动退化。** 没有 `RuntimeShader` 走 `RenderEffect`，再没有走实色底 —— 调用方不用写分支，但要知道低版本设备看不到折射。
+3. **几何只有一个来源：G2 场。** 裁剪用的 Path、shader 里的距离场（`glassSd`：角部解三次贝塞尔最近点，胶囊端头走 `capsuleEndSd`）、倒角带宽度与法线、折射位移、方向光高光带、`continuousBorder` 的描边，全部由同一套 G2 参数给出——角部是「肩部贝塞尔 → 圆弧 → 肩部贝塞尔」，不是把圆角当标准圆弧近似。所以要守的是三件事：
+   - 两条渲染路径必须传同一个半径与尺寸：`drawBackdrop` 靠 Path 裁剪，`Modifier.softGlass` 靠 shader 自己 `sd > 0` 裁剪，参数不一致就会在边界露出一圈。
+   - `Modifier.softGlass` 的场固定按 `Continuity.Default` 求（`G2FieldCache` 不接自定义 continuity），自定义 `Continuity` 只在 Path / 裁剪侧生效。
+   - 别把胶囊换回原生 `Outline.Rounded`：半径吃满短边时轮廓是「肩部贝塞尔 + 90° 圆弧」，原生给的是半圆，两者不重合。
+4. **lambda 按引用比较。** `drawBackdrop` 的 `effects` / `layerBlock` / `onDrawSurface` / `onDrawBackdrop` 走引用相等：每次重组新建 lambda 都会被判定为变更新，进而 `invalidateDrawCache()` 重建效果链（`RenderEffect` 重新组装、`runtimeShaderEffect` 重灌 uniform）；`layerBackdrop` 的 `mustRecord` 是引用比较，一变就 `markNeedsRecord()` 重录采样层。需要的地方用 `remember` 包住。`shape` 比的是 lambda 产出的 `Shape` 值（`Continuous*` 实现了 `equals`），但 `equals` 与 `hashCode` 都会再调一次 lambda，别在里面做重活。
+5. **能力不足时静默降级，两条路不一样。** `blur` / `colorControls` 依赖 `RenderEffect`，不支持时整条链 no-op（画面就是没模糊的采样）；`runtimeShaderEffect` 依赖 `RuntimeShader`，不支持时折射与方向光不出现；`Modifier.softGlass` 拿不到程序时退回 14% 白底。调用方不用写分支，但要知道 API 31 以下连模糊都没有，31–32 有模糊没有折射。
 
 ## 八、构建与测试
 
