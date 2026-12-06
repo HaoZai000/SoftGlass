@@ -2,7 +2,7 @@ package com.haooz.softglass.platform
 
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asSkiaBitmap
-import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.skiaCanvas
 import androidx.compose.ui.graphics.toComposeImageBitmap
 import org.jetbrains.skia.BlendMode
 import org.jetbrains.skia.Image
@@ -40,7 +40,7 @@ actual class GlassShaderProgram actual constructor(source: String) {
             GlassBlend.NORMAL -> BlendMode.SRC_OVER
         }
         @Suppress("DEPRECATION", "DEPRECATION_ERROR")
-        canvas.nativeCanvas.drawRect(Rect.makeWH(width, height), paint)
+        canvas.skiaCanvas.drawRect(Rect.makeWH(width, height), paint)
     }
 }
 

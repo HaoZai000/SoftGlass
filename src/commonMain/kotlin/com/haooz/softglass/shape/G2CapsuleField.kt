@@ -187,8 +187,8 @@ object G2CapsuleField {
         val halfW = width * 0.5
         val halfH = height * 0.5
         val vertical = halfH > halfW
-        val halfLong = (if (vertical) halfH else halfW).toDouble()
-        val r = (if (vertical) halfW else halfH).toDouble()
+        val halfLong = if (vertical) halfH else halfW
+        val r = if (vertical) halfW else halfH
         val cap = continuity.capsuleProfile
         val ratio = if (r > 0.0) ((halfLong / r - 1.0) / cap.extendedFraction).coerceIn(0.0, 1.0) else 0.0
         val extFrac = cap.extendedFraction * ratio

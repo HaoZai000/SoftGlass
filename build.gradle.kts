@@ -1,7 +1,7 @@
 plugins {
     id("org.jetbrains.kotlin.multiplatform") version "2.4.10"
     id("com.android.kotlin.multiplatform.library") version "9.4.0"
-    id("org.jetbrains.compose") version "1.12.0"
+    id("org.jetbrains.compose") version "1.12.2"
     id("org.jetbrains.kotlin.plugin.compose") version "2.4.10"
     `maven-publish`
 }
@@ -10,6 +10,10 @@ group = "com.haooz.softglass"
 version = providers.gradleProperty("softglass.version").getOrElse("0.1.5")
 
 kotlin {
+    compilerOptions {
+        // GlassShaderProgram 是 expect/actual class，Kotlin 仍标 Beta；没有别的关法。
+        freeCompilerArgs.add("-Xexpect-actual-classes")
+    }
     android {
         namespace = "com.haooz.softglass"
         compileSdk = 37
@@ -39,7 +43,7 @@ kotlin {
         }
 
         // jvm 与 iOS 共用 Skiko 后端。
-        val skikoMain by creating {
+        val skikoMain = create("skikoMain") {
             dependsOn(commonMain.get())
         }
         getByName("jvmMain").dependsOn(skikoMain)
