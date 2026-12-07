@@ -45,9 +45,6 @@ const float3 GLASS_LUMA = float3(0.2126, 0.7152, 0.0722);
 
 float luma(float3 c) { return dot(c, GLASS_LUMA); }
 
-// 采样层是透明底的：没画任何东西的地方是预乘 (0,0,0,0)。
-// 只取 rgb 会把「透明」当成纯黑喂给后面的调色，所以这里先还原非预乘色，
-// 覆盖度（alpha）单独返回，由 main 收窄输出 alpha，让空内容处透出真实背景。
 float4 sampleContentRGBA(float2 p) {
     float4 s = content.eval(clamp(p, float2(0.5), uSize - 0.5));
     return float4(s.rgb / max(s.a, 1e-4), s.a);
@@ -57,9 +54,9 @@ float3 sampleContent(float2 p) {
     return sampleContentRGBA(p).rgb;
 }
 
-// 大模糊底：用两次对角采样近似圆盘平均；内容已模糊，足以代表大范围平均色。
 float3 contentBig(float2 p, float3 center) {
-    float r = min(uSize.x, uSize.y) * 0.42;
+    float2 shapeSize = max(uShapeRect.zw - uShapeRect.xy, float2(1.0));
+    float r = min(shapeSize.x, shapeSize.y) * 0.42;
     float3 sum = center;
     for (int i = 0; i < 2; i++) {
         float a = float(i) * 3.1415927 + 0.6;
@@ -174,9 +171,6 @@ half4 main(float2 fragCoord) {
         ? float3(0.0, 0.0, 1.0)
         : normalize(float3(nxy.x, nxy.y, 1.0));
 
-    // 中心只采一次：颜色给内区 / 大模糊底色用，alpha 就是这一像素的「有内容」覆盖度。
-    // 覆盖度用 smoothstep 收一下：只有整片邻域都空（采到全透明）才把玻璃压透明，
-    // 半透明内容（≥ 0.25）仍按不透明输出，现有玻璃观感不变。
     float4 centerSample = sampleContentRGBA(fragCoord);
     float coverage = smoothstep(0.0, 0.25, centerSample.a);
 
@@ -209,7 +203,7 @@ half4 main(float2 fragCoord) {
 
     float4 glassMaterial = processGlassColor(materialRgb, bigCol);
 
-    float tEdge = smoothstep(0.0, 1.0, fragCoord.y / max(uSize.y, 1.0));
+    float tEdge = smoothstep(0.0, 1.0, (fragCoord.y - uShapeRect.y) / max(shapeSize.y, 1.0));
     glassMaterial.rgb += tEdge * tEdge * uInnerBottom;
 
     if (!inner && uEdgeHighlight > 0.5) {

@@ -2,16 +2,21 @@
 
 本项目的所有重要变更都会记录在这里。版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-## [未发布]
+## [0.1.6] - 2026-12-07
 
 ### 新增
 
 - `GlassTuning.sheetBlurDp`：底部弹层背景的采样模糊档，柔光 24dp / 液态 20dp / 无材质 0dp；同步下发 `LocalGlassSheetBlurDp`。
 - `SheetFill`：底部弹层专用本色，比面板实一档（暗 #1E1E1E / 亮 #F2F2F2，unshade 0.72 / 0.78）。
+- `GlassRuntimeShader.applySoftGlassLive(...)`：按面板尺寸与效果外扩直接折算采样层尺寸和面板矩形；`applySoftGlass` 新增 `shapeRectPx` 入参。
 
 ### 调整
 
 - `GlassTuning.dialogBlurDp` 默认 12 → 16，液态档 8 → 12。
+
+### 修复
+
+- 实时采样 shader 的大范围取色半径与底部渐变改以面板矩形为基准，带外扩的采样层不再把边缘误判为面板边缘（重影 / 拉丝）。
 
 ## [0.1.5] - 2026-12-06
 

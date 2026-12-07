@@ -38,7 +38,12 @@ internal fun liquidBandLimitRatio(edgePow: Float): Float {
     return ((lo + hi) * 0.5f).coerceAtMost(0.85f)
 }
 
-/** 把样式灌入实时录制版 shader；尺寸与圆角由调用方按当前布局传入。 */
+/** 把样式灌入实时录制版 shader；尺寸与圆角由调用方按当前布局传入。
+ *
+ * @param width 采样层宽度。
+ * @param height 采样层高度，同 [width]。
+ * @param shapeRectPx 面板在采样层里的矩形；省略即贴合整层。
+ */
 fun GlassRuntimeShader.applySoftGlass(
     style: SoftGlassStyle,
     width: Float,
@@ -142,4 +147,34 @@ fun GlassRuntimeShader.applySoftGlass(
     setFloatUniform("uBurn", style.burn)
     val gc = style.glassColor
     setFloatUniform("uGlassColor", gc.red, gc.green, gc.blue, style.glassColorMix)
+}
+
+/**
+ * 实时路径的常规入口
+ *
+ * @param panelWidth 面板宽（节点尺寸）
+ * @param panelHeight 面板高（节点尺寸）
+ * @param padding 效果链算出的外扩，直接传 `GlassEffectScope.padding`
+ */
+fun GlassRuntimeShader.applySoftGlassLive(
+    style: SoftGlassStyle,
+    panelWidth: Float,
+    panelHeight: Float,
+    padding: Float,
+    radiusPx: Float? = null,
+    density: Float = GlassEnvironment.density,
+) {
+    val pad = if (padding > 0f) padding.toInt().toFloat() else 0f
+    applySoftGlass(
+        style = style,
+        width = panelWidth + 2f * pad,
+        height = panelHeight + 2f * pad,
+        radiusPx = radiusPx,
+        shapeRectPx = if (pad > 0f) {
+            floatArrayOf(pad, pad, pad + panelWidth, pad + panelHeight)
+        } else {
+            null
+        },
+        density = density,
+    )
 }
