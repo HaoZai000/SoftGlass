@@ -2,6 +2,17 @@
 
 本项目的所有重要变更都会记录在这里。版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [未发布]
+
+### 新增
+
+- `GlassTuning.sheetBlurDp`：底部弹层背景的采样模糊档，柔光 24dp / 液态 20dp / 无材质 0dp；同步下发 `LocalGlassSheetBlurDp`。
+- `SheetFill`：底部弹层专用本色，比面板实一档（暗 #1E1E1E / 亮 #F2F2F2，unshade 0.72 / 0.78）。
+
+### 调整
+
+- `GlassTuning.dialogBlurDp` 默认 12 → 16，液态档 8 → 12。
+
 ## [0.1.5] - 2026-12-06
 
 ### 新增

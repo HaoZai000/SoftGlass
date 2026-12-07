@@ -21,6 +21,14 @@ object BarFill : GlassFill {
         style.filledWith(if (isDark) Color(0xFF222222) else Color.White, if (isDark) 0.45f else 0.55f)
 }
 
+/**
+ * 底部弹层专用：面积大、贴着内容区，本色要比面板实一档
+ */
+object SheetFill : GlassFill {
+    override fun apply(style: SoftGlassStyle, isDark: Boolean): SoftGlassStyle =
+        style.filledWith(if (isDark) Color(0xFF1E1E1E) else Color(0xFFF2F2F2), if (isDark) 0.8f else 0.78f)
+}
+
 data class CustomizeFill(val color: Color) : GlassFill {
     override fun apply(style: SoftGlassStyle, isDark: Boolean): SoftGlassStyle =
         style.filledWith(color, if (isDark) 0.55f else 0.65f)

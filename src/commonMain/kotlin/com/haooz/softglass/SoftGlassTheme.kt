@@ -42,7 +42,8 @@ val LocalGlassIsDark = compositionLocalOf { false }
 val LocalMaterialNoneEnabled = compositionLocalOf { false }
 val LocalGlassBlurDp = compositionLocalOf { 6f }
 val LocalGlassPanelBlurDp = compositionLocalOf { 12f }
-val LocalGlassDialogBlurDp = compositionLocalOf { 12f }
+val LocalGlassDialogBlurDp = compositionLocalOf { 16f }
+val LocalGlassSheetBlurDp = compositionLocalOf { 24f }
 val LocalGlassSurfaceAlphaDrop = compositionLocalOf {
     GlassSurfaceAlphaDrop(0.2f, 0.32f)
 }
@@ -74,6 +75,7 @@ fun SoftGlassTheme(
         LocalGlassBlurDp provides tuning.blurDp,
         LocalGlassPanelBlurDp provides tuning.panelBlurDp,
         LocalGlassDialogBlurDp provides tuning.dialogBlurDp,
+        LocalGlassSheetBlurDp provides tuning.sheetBlurDp,
         LocalGlassSurfaceAlphaDrop provides GlassSurfaceAlphaDrop(
             tuning.surfaceAlphaDropLight,
             tuning.surfaceAlphaDropDark,

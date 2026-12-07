@@ -11,7 +11,8 @@ enum class GlassMaterialLevel { SOFT, LIQUID, FROSTED, NONE }
 data class GlassTuning(
     val blurDp: Float = 6f,
     val panelBlurDp: Float = 12f,
-    val dialogBlurDp: Float = 12f,
+    val dialogBlurDp: Float = 16f,
+    val sheetBlurDp: Float = 24f,
     val surfaceAlphaDropLight: Float = 0.2f,
     val surfaceAlphaDropDark: Float = 0.32f,
     val refractionScale: Float = 1f,
@@ -25,7 +26,8 @@ fun GlassMaterialLevel.tuning(): GlassTuning = when (this) {
     GlassMaterialLevel.LIQUID -> GlassTuning(
         blurDp = 4f,
         panelBlurDp = 8f,
-        dialogBlurDp = 8f,
+        dialogBlurDp = 12f,
+        sheetBlurDp = 20f,
     )
     GlassMaterialLevel.FROSTED -> GlassTuning(
         surfaceAlphaDropLight = 0f,
@@ -37,6 +39,7 @@ fun GlassMaterialLevel.tuning(): GlassTuning = when (this) {
         blurDp = 0f,
         panelBlurDp = 0f,
         dialogBlurDp = 0f,
+        sheetBlurDp = 0f,
         surfaceAlphaDropLight = 0f,
         surfaceAlphaDropDark = 0f,
         refractionScale = 0f,
