@@ -8,6 +8,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.GraphicsLayerScope
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
 import androidx.compose.ui.graphics.drawscope.DrawScope
@@ -19,6 +20,7 @@ import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.positionOnScreen
 import androidx.compose.ui.unit.Density
 import com.haooz.softglass.backdrop.GlassBackdrop
+import com.haooz.softglass.backdrop.GlassEffectScope
 import com.haooz.softglass.internal.InverseLayerScope
 
 private val DefaultOnDraw: ContentDrawScope.() -> Unit = { drawContent() }
@@ -70,16 +72,25 @@ class LayerBackdrop internal constructor(
     ) {
         val coordinates = coordinates ?: return
         val layerCoordinates = layerCoordinates ?: return
+        val offset = try {
+            layerCoordinates.localPositionOf(coordinates)
+        } catch (_: Exception) {
+            // 跨窗口（Popup / Dialog）时 localPositionOf 不可用：窗口内坐标各自从窗口左上角算起，
+            // 直接相减会带上弹窗窗口的屏幕偏移，必须用屏幕坐标对齐。
+            coordinates.positionOnScreen() - layerCoordinates.positionOnScreen()
+        }
+        // 采样层 = 节点尺寸 + 2*padding，节点自身的图层变换按节点尺寸求值
+        val pad = ((density as? GlassEffectScope)?.padding ?: 0f).toInt().toFloat()
+        val nodeSize = Size(
+            (size.width - 2f * pad).coerceAtLeast(1f),
+            (size.height - 2f * pad).coerceAtLeast(1f),
+        )
         withTransform({
             if (layerBlock != null) {
-                with(obtainInverseLayerScope()) { inverseTransform(density, layerBlock) }
-            }
-            val offset = try {
-                layerCoordinates.localPositionOf(coordinates)
-            } catch (_: Exception) {
-                // 跨窗口（Popup / Dialog）时 localPositionOf 不可用；窗口内坐标各自从窗口
-                // 左上角算起，直接相减会带上弹窗窗口的屏幕偏移，必须用屏幕坐标对齐。
-                coordinates.positionOnScreen() - layerCoordinates.positionOnScreen()
+                with(obtainInverseLayerScope()) {
+                    prepare(nodeSize, density, layerBlock)
+                    applyInverseLayerTransform()
+                }
             }
             translate(-offset.x, -offset.y)
             if (recordScale != 1f) {

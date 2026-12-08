@@ -4,7 +4,6 @@ package com.haooz.softglass.glass
 val SOFT_GLASS_LIVE_SHADER = GLASS_SDF + GLASS_LIQUID + """
 uniform shader content;
 
-uniform float2 uSize;
 uniform float4 uShapeRect;
 
 uniform float  uEdgePx;
@@ -45,13 +44,27 @@ const float3 GLASS_LUMA = float3(0.2126, 0.7152, 0.0722);
 
 float luma(float3 c) { return dot(c, GLASS_LUMA); }
 
+// 采样落在面板矩形内。采样层为了模糊向外多铺了一圈，那一圈只服务模糊；
+// 折射 / 反射若取到它，边缘会吸到面板外侧的内容，出现一条暗带。
 float4 sampleContentRGBA(float2 p) {
-    float4 s = content.eval(clamp(p, float2(0.5), uSize - 0.5));
+    float4 s = content.eval(clamp(p, uShapeRect.xy + 0.5, uShapeRect.zw - 0.5));
     return float4(s.rgb / max(s.a, 1e-4), s.a);
 }
 
-float3 sampleContent(float2 p) {
-    return sampleContentRGBA(p).rgb;
+// 面板滑出屏幕时，采样层里对应那块是空的（透明）。空内容的 rgb 是 0，除以 alpha 得到纯黑，
+// 拿去当颜色就会在卡片边缘画出一条黑带。取色先退到 anchor 这个像素：它脚下有内容，
+// 覆盖度才不会是 0；退不回来就说明这个像素本来就没内容，交给覆盖度收掉。
+float4 sampleColorRGBA(float2 p, float2 anchor) {
+    float4 s = sampleContentRGBA(p);
+    if (s.a < 0.02) {
+        s = sampleContentRGBA(mix(p, anchor, 0.5));
+        if (s.a < 0.02) { s = sampleContentRGBA(anchor); }
+    }
+    return s;
+}
+
+float3 sampleContent(float2 p, float2 anchor) {
+    return sampleColorRGBA(p, anchor).rgb;
 }
 
 float3 contentBig(float2 p, float3 center) {
@@ -60,7 +73,7 @@ float3 contentBig(float2 p, float3 center) {
     float3 sum = center;
     for (int i = 0; i < 2; i++) {
         float a = float(i) * 3.1415927 + 0.6;
-        sum += sampleContent(p + float2(cos(a), sin(a)) * r);
+        sum += sampleContent(p + float2(cos(a), sin(a)) * r, p);
     }
     return sum / 3.0;
 }
@@ -124,20 +137,20 @@ float4 processLighting(float4 color, float3 normal, float x, float falloffEnd) {
 float3 sampleLiquidContent(float2 baseCoord, float2 p, float2 halfSize, float2 nrm, float sd) {
     float2 offset = liquidRefractOffset(p, nrm, sd);
     float2 base = baseCoord + offset;
-    if (uLiquidDispersion <= 0.0) { return sampleContent(base); }
+    if (uLiquidDispersion <= 0.0) { return sampleContent(base, baseCoord); }
 
     float2 spread = offset * (uLiquidDispersion * (p.x * p.y) / max(halfSize.x * halfSize.y, 1e-3));
     float3 c = float3(0.0);
-    c.r += sampleContent(base + spread).r / 3.5;
-    float3 s1 = sampleContent(base + spread * (2.0 / 3.0));
+    c.r += sampleContent(base + spread, baseCoord).r / 3.5;
+    float3 s1 = sampleContent(base + spread * (2.0 / 3.0), baseCoord);
     c.r += s1.r / 3.5; c.g += s1.g / 7.0;
-    float3 s2 = sampleContent(base + spread * (1.0 / 3.0));
+    float3 s2 = sampleContent(base + spread * (1.0 / 3.0), baseCoord);
     c.r += s2.r / 3.5; c.g += s2.g / 3.5;
-    c.g += sampleContent(base).g / 3.5;
-    float3 s4 = sampleContent(base - spread * (1.0 / 3.0));
+    c.g += sampleContent(base, baseCoord).g / 3.5;
+    float3 s4 = sampleContent(base - spread * (1.0 / 3.0), baseCoord);
     c.g += s4.g / 3.5; c.b += s4.b / 3.0;
-    c.b += sampleContent(base - spread * (2.0 / 3.0)).b / 3.0;
-    float3 s6 = sampleContent(base - spread);
+    c.b += sampleContent(base - spread * (2.0 / 3.0), baseCoord).b / 3.0;
+    float3 s6 = sampleContent(base - spread, baseCoord);
     c.r += s6.r / 7.0; c.b += s6.b / 3.0;
     return c;
 }
@@ -176,14 +189,14 @@ half4 main(float2 fragCoord) {
 
     float3 refractionCol;
     if (inner) {
-        refractionCol = centerSample.rgb;
+        refractionCol = sampleColorRGBA(fragCoord, fragCoord).rgb;
     } else if (uLiquid > 0.5) {
         refractionCol = sampleLiquidContent(fragCoord, p, halfSize, nrm, sd);
     } else {
         float3 refractDir = miRefract(float3(0.0, 0.0, -1.0), normal, 1.0 / uIOR);
         float refractThickness = mix((uThicknessPx - uEdgePx) * 2.0, uThicknessPx * 2.0, w);
         refractThickness *= step(0.5, uThicknessPx);
-        refractionCol = sampleContent(fragCoord + refractDir.xy * refractThickness);
+        refractionCol = sampleContent(fragCoord + refractDir.xy * refractThickness, fragCoord);
     }
 
     float3 materialRgb;
@@ -193,13 +206,13 @@ half4 main(float2 fragCoord) {
     } else {
         float2 refractXY = 2.0 * normal.z * normal.xy;
         float3 reflectionCol = sampleContent(
-            fragCoord + refractXY * (uReflectOffsetPx * (1.0 - w))
+            fragCoord + refractXY * (uReflectOffsetPx * (1.0 - w)), fragCoord
         );
         materialRgb = mix(refractionCol, reflectionCol, (1.0 - nmlZ) * uReflStrength * edgeGate);
         materialRgb = addLight(materialRgb, reflectionCol, (1.0 - w) * uReflLighten * edgeGate);
     }
 
-    float3 bigCol = contentBig(fragCoord, centerSample.rgb);
+    float3 bigCol = contentBig(fragCoord, sampleColorRGBA(fragCoord, fragCoord).rgb);
 
     float4 glassMaterial = processGlassColor(materialRgb, bigCol);
 

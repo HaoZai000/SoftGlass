@@ -164,11 +164,12 @@ private class DrawBackdropNode(
 
     private val recordBackdropBlock: DrawScope.() -> Unit = {
         val canvas = drawContext.canvas
-        val padding = padding
-        if (padding != 0f) canvas.translate(padding, padding)
+        // 外扩量按整像素落地：采样层尺寸、shader 的 uSize / uShapeRect 都用同一个值
+        val pad = padding.toInt().toFloat()
+        if (pad != 0f) canvas.translate(pad, pad)
         val custom = onDrawBackdrop
         if (custom != null) custom(this, sourceBlock) else sourceBlock()
-        if (padding != 0f) canvas.translate(-padding, -padding)
+        if (pad != 0f) canvas.translate(-pad, -pad)
     }
 
     private val drawBackdropLayer: DrawScope.() -> Unit = drawBackdropLayer@{

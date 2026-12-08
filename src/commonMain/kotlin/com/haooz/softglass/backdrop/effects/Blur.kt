@@ -5,12 +5,14 @@ import androidx.compose.ui.graphics.TileMode
 import com.haooz.softglass.backdrop.GlassEffectScope
 import com.haooz.softglass.platform.isRenderEffectSupported
 
+/**
+ * 模糊。采样层会按半径向外扩一圈（[padding]）：倒角带的折射、反射要往面板外面取样，
+ * 采样层紧贴面板时这些取样只能截到贴边的那一行像素，滚动时那一行逐帧换色，边缘就跟着跳。
+ */
 fun GlassEffectScope.blur(radius: Float, edgeTreatment: TileMode = TileMode.Clamp) {
     if (!isRenderEffectSupported() || radius <= 0f) return
 
-    if (edgeTreatment != TileMode.Clamp || renderEffect != null) {
-        if (radius > padding) padding = radius
-    }
+    if (radius > padding) padding = radius
 
     val scaledRadius = radius * downsampleScale
     renderEffect = BlurEffect(renderEffect, scaledRadius, scaledRadius, edgeTreatment)

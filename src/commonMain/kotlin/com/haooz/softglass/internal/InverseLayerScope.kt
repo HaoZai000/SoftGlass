@@ -16,7 +16,6 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.DrawTransform
 import androidx.compose.ui.unit.Density
-import com.haooz.softglass.backdrop.GlassEffectScope
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
@@ -50,24 +49,34 @@ internal class InverseLayerScope : GraphicsLayerScope {
 
     private var matrix: Matrix? = null
 
-    fun DrawTransform.inverseTransform(
-        density: Density,
-        layerBlock: GraphicsLayerScope.() -> Unit,
-    ) {
-        // 采样缓冲 = 节点尺寸 + 2*padding，先减回节点尺寸再求值。
-        val contentSize = (density as? GlassEffectScope)?.let { scope ->
-            Size(
-                (size.width - 2f * scope.padding).coerceAtLeast(1f),
-                (size.height - 2f * scope.padding).coerceAtLeast(1f),
-            )
-        } ?: size
+    // 节点图层变换（scale / rotation）的逆，2×2 展开；[prepare] 里算一次
+    private var inv00: Float = 1f
+    private var inv01: Float = 0f
+    private var inv10: Float = 0f
+    private var inv11: Float = 1f
 
-        this@InverseLayerScope.size = contentSize
-        this@InverseLayerScope.density = density.density
+    /** 读入一次 [layerBlock]，算出节点图层变换的逆。每次采样前调用。 */
+    fun prepare(nodeSize: Size, density: Density, layerBlock: GraphicsLayerScope.() -> Unit) {
+        size = nodeSize
+        this.density = density.density
         fontScale = density.fontScale
 
         layerBlock()
-        inverseTransformAtTopLeft(rotationZ, scaleX, scaleY)
+        updateInverse()
+    }
+
+    /** 在采样空间里抵消节点自身的图层变换。 */
+    fun DrawTransform.applyInverseLayerTransform() {
+        if (inv01 == 0f && inv10 == 0f) {
+            if (inv00 != 1f || inv11 != 1f) scale(inv00, inv11, Offset.Zero)
+            return
+        }
+        val matrix = matrix ?: Matrix().also { matrix = it }
+        matrix[0, 0] = inv00
+        matrix[0, 1] = inv01
+        matrix[1, 0] = inv10
+        matrix[1, 1] = inv11
+        transform(matrix)
     }
 
     fun reset() {
@@ -94,23 +103,20 @@ internal class InverseLayerScope : GraphicsLayerScope {
         colorFilter = null
         compositingStrategy = CompositingStrategy.Auto
         matrix = null
+        inv00 = 1f
+        inv01 = 0f
+        inv10 = 0f
+        inv11 = 1f
     }
 
-    private fun DrawTransform.inverseTransformAtTopLeft(
-        rotationZ: Float = 0f,
-        scaleX: Float = 1f,
-        scaleY: Float = 1f,
-    ) {
+    private fun updateInverse() {
         if (rotationZ == 0f) {
-            if (scaleX != 0f && scaleY != 0f) {
-                scale(1f / scaleX, 1f / scaleY, Offset.Zero)
-            }
+            inv00 = if (scaleX != 0f) 1f / scaleX else 1f
+            inv01 = 0f
+            inv10 = 0f
+            inv11 = if (scaleY != 0f) 1f / scaleY else 1f
             return
         }
-
-        val matrix = matrix ?: Matrix().also { matrix = it }
-        if (matrix.values.size < 16) return
-
         val rz = rotationZ * (PI / 180.0)
         val rsz = sin(rz).toFloat()
         val rcz = cos(rz).toFloat()
@@ -119,12 +125,17 @@ internal class InverseLayerScope : GraphicsLayerScope {
         val a10 = -rsz * scaleX
         val a11 = rcz * scaleY
         val det = a00 * a11 - a01 * a10
-        if (det == 0f) return
+        if (det == 0f) {
+            inv00 = 1f
+            inv01 = 0f
+            inv10 = 0f
+            inv11 = 1f
+            return
+        }
         val invDet = 1f / det
-        matrix[0, 0] = a11 * invDet
-        matrix[0, 1] = -a01 * invDet
-        matrix[1, 0] = -a10 * invDet
-        matrix[1, 1] = a00 * invDet
-        transform(matrix)
+        inv00 = a11 * invDet
+        inv01 = -a01 * invDet
+        inv10 = -a10 * invDet
+        inv11 = a00 * invDet
     }
 }

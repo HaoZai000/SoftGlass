@@ -1,6 +1,7 @@
 package com.haooz.softglass.glass
 
 import com.haooz.softglass.GlassEnvironment
+import com.haooz.softglass.internal.LiveShaderBuildScope
 import com.haooz.softglass.platform.GlassRuntimeShader
 import com.haooz.softglass.shape.G2FieldCache
 import kotlin.math.PI
@@ -40,9 +41,10 @@ internal fun liquidBandLimitRatio(edgePow: Float): Float {
 
 /** 把样式灌入实时录制版 shader；尺寸与圆角由调用方按当前布局传入。
  *
- * @param width 采样层宽度。
- * @param height 采样层高度，同 [width]。
- * @param shapeRectPx 面板在采样层里的矩形；省略即贴合整层。
+ * @param width 面板（节点）宽度。
+ * @param height 面板（节点）高度，同 [width]。
+ * @param shapeRectPx 面板在采样层里的矩形；省略即按 [width]/[height] + [padding] 推出来。
+ * @param padding 效果链外扩量。效果链带模糊时采样层会比节点大一圈。
  */
 fun GlassRuntimeShader.applySoftGlass(
     style: SoftGlassStyle,
@@ -51,18 +53,22 @@ fun GlassRuntimeShader.applySoftGlass(
     radiusPx: Float? = null,
     shapeRectPx: FloatArray? = null,
     density: Float = GlassEnvironment.density,
+    padding: Float = LiveShaderBuildScope.panelPadding,
 ) {
     if (width <= 0f || height <= 0f) return
+    // 外扩按整像素落地，与 DrawBackdrop 里建采样层时同一口径
+    val pad = padding.coerceAtLeast(0f).toInt().toFloat()
+    // 面板在采样层里的矩形：没外扩时就是整层，外扩后贴在中间
     val rect = shapeRectPx?.takeIf { it.size >= 4 }
-    val shapeLeft = rect?.get(0) ?: 0f
-    val shapeTop = rect?.get(1) ?: 0f
-    val shapeRight = rect?.get(2) ?: width
-    val shapeBottom = rect?.get(3) ?: height
+        ?: floatArrayOf(pad, pad, pad + width, pad + height)
+    val shapeLeft = rect[0]
+    val shapeTop = rect[1]
+    val shapeRight = rect[2]
+    val shapeBottom = rect[3]
     val half = minOf(shapeRight - shapeLeft, shapeBottom - shapeTop).coerceAtLeast(1f) * 0.5f
     val edgePx = style.edgeWidth
     val refractionOn = style.refractionScale > 0f
 
-    setFloatUniform("uSize", width, height)
     setFloatUniform("uShapeRect", shapeLeft, shapeTop, shapeRight, shapeBottom)
     val r = (radiusPx ?: half).coerceIn(0f, half)
     val shapeW = shapeRight - shapeLeft
@@ -164,17 +170,12 @@ fun GlassRuntimeShader.applySoftGlassLive(
     radiusPx: Float? = null,
     density: Float = GlassEnvironment.density,
 ) {
-    val pad = if (padding > 0f) padding.toInt().toFloat() else 0f
     applySoftGlass(
         style = style,
-        width = panelWidth + 2f * pad,
-        height = panelHeight + 2f * pad,
+        width = panelWidth,
+        height = panelHeight,
         radiusPx = radiusPx,
-        shapeRectPx = if (pad > 0f) {
-            floatArrayOf(pad, pad, pad + panelWidth, pad + panelHeight)
-        } else {
-            null
-        },
         density = density,
+        padding = padding,
     )
 }
