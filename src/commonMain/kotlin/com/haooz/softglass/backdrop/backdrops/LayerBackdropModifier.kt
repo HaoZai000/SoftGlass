@@ -17,24 +17,28 @@ import com.haooz.softglass.internal.recordLayer
 import kotlin.math.roundToInt
 
 /**
- * @param recordKey 被录制内容的指纹，值未变时跳过录制；null 表示每帧录制。
- * @param mustRecord draw 阶段强制录制谓词，用于指纹稳定但滚动/动画仍在改像素的情况。
+ * @param recordKey 被录制内容的指纹，值未变时跳过录制
+ * @param mustRecord draw 阶段强制录制谓词，用于指纹稳定但滚动/动画仍在改像素的情况
+ * @param alwaysRecord 每帧重录。[recordKey] / [mustRecord] 都表达不了的内容用
  */
 fun Modifier.layerBackdrop(
     backdrop: LayerBackdrop,
     recordKey: Any? = null,
     mustRecord: (() -> Boolean)? = null,
     recordScale: Float = backdrop.recordScale,
-): Modifier = this then LayerBackdropElement(backdrop, recordKey, mustRecord, recordScale)
+    alwaysRecord: Boolean = false,
+): Modifier = this then LayerBackdropElement(backdrop, recordKey, mustRecord, recordScale, alwaysRecord)
 
 private class LayerBackdropElement(
     val backdrop: LayerBackdrop,
     val recordKey: Any? = null,
     val mustRecord: (() -> Boolean)? = null,
     val recordScale: Float = backdrop.recordScale,
+    val alwaysRecord: Boolean = false,
 ) : ModifierNodeElement<LayerBackdropNode>() {
 
-    override fun create(): LayerBackdropNode = LayerBackdropNode(backdrop, recordKey, mustRecord, recordScale)
+    override fun create(): LayerBackdropNode =
+        LayerBackdropNode(backdrop, recordKey, mustRecord, recordScale, alwaysRecord)
 
     override fun update(node: LayerBackdropNode) {
         if (node.backdrop != backdrop) {
@@ -43,6 +47,7 @@ private class LayerBackdropElement(
         }
         node.recordKey = recordKey
         node.mustRecord = mustRecord
+        node.alwaysRecord = alwaysRecord
         if (node.recordScale != recordScale) {
             node.recordScale = recordScale
             node.markNeedsRecord()
@@ -63,6 +68,7 @@ private class LayerBackdropElement(
         if (recordKey != other.recordKey) return false
         if (recordScale != other.recordScale) return false
         if (mustRecord !== other.mustRecord) return false
+        if (alwaysRecord != other.alwaysRecord) return false
         return true
     }
 
@@ -71,6 +77,7 @@ private class LayerBackdropElement(
         result = 31 * result + (recordKey?.hashCode() ?: 0)
         result = 31 * result + recordScale.hashCode()
         result = 31 * result + (mustRecord?.hashCode() ?: 0)
+        result = 31 * result + alwaysRecord.hashCode()
         return result
     }
 }
@@ -80,6 +87,7 @@ private class LayerBackdropNode(
     var recordKey: Any? = null,
     var mustRecord: (() -> Boolean)? = null,
     var recordScale: Float = backdrop.recordScale,
+    var alwaysRecord: Boolean = false,
 ) : DrawModifierNode, GlobalPositionAwareModifierNode, Modifier.Node() {
 
     private var needsRecord = true
@@ -94,7 +102,7 @@ private class LayerBackdropNode(
         val w = size.width.roundToInt()
         val h = size.height.roundToInt()
         val force = mustRecord?.invoke() == true
-        val shouldRecord = recordKey == null || force || needsRecord || recordedW != w || recordedH != h
+        val shouldRecord = alwaysRecord || force || needsRecord || recordedW != w || recordedH != h
         if (shouldRecord) {
             needsRecord = false
             recordedW = w
