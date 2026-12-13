@@ -2,6 +2,16 @@
 
 本项目的所有重要变更都会记录在这里。版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.8] - 2026-12-13
+
+### 新增
+
+- `Modifier.layerBackdrop` 新增 `alwaysRecord` 开关：`recordKey == null` 不再等价于「每帧重录」，空键只表示「没有指纹」，仅在首次挂载、尺寸变化与元素更新时录一次；确实需要每帧重录的场景显式传 `alwaysRecord = true`。
+
+### 修复
+
+- 采样层记录键为空时自激空转：录完 `contentVersion++` 又在绘制期被读到，下一帧判失效再录，静止页面也一直空转。
+
 ## [0.1.7] - 2026-12-08
 
 ### 修复
