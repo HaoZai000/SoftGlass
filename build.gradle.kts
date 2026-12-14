@@ -21,6 +21,14 @@ kotlin {
     }
     jvm()
 
+    // Web（Wasm）：给 NexioUI 的组件画廊在浏览器里原生绘制用。
+    val enableWasm = (project.findProperty("softglass.wasm") as? String)?.toBoolean() ?: true
+    if (enableWasm) {
+        wasmJs {
+            browser()
+        }
+    }
+
     // 默认包含 iOS；只编 Android / JVM 时传 -Psoftglass.ios=false。
     val enableIos = (project.findProperty("softglass.ios") as? String)?.toBoolean() ?: true
     if (enableIos) {
@@ -47,6 +55,9 @@ kotlin {
             dependsOn(commonMain.get())
         }
         getByName("jvmMain").dependsOn(skikoMain)
+        if (enableWasm) {
+            getByName("wasmJsMain").dependsOn(skikoMain)
+        }
         if (enableIos) {
             val iosMain = maybeCreate("iosMain").apply { dependsOn(commonMain.get()) }
             iosMain.dependsOn(skikoMain)

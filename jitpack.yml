@@ -6,4 +6,4 @@ jdk:
   - openjdk17
 
 install:
-  - ./gradlew publishToMavenLocal -Psoftglass.ios=false
+  - ./gradlew publishToMavenLocal -Psoftglass.ios=false -Psoftglass.wasm=false

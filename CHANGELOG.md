@@ -2,6 +2,12 @@
 
 本项目的所有重要变更都会记录在这里。版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [未发布]
+
+### 新增
+
+- `wasmJs` 目标（Web / Wasm）：`wasmJsMain` 继承 `skikoMain`，Skiko 那套 `RuntimeEffect` / `Image.makeRaster` / `asSkiaBitmap` 实现零改动直接编成浏览器制品，供 NexioUI 的组件画廊在 Web 上原生绘制玻璃。默认开启，`-Psoftglass.wasm=false` 可关（JitPack 发布即关）。
+
 ## [0.1.8] - 2026-12-13
 
 ### 新增
