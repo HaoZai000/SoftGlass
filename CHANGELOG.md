@@ -2,11 +2,20 @@
 
 本项目的所有重要变更都会记录在这里。版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-## [未发布]
+## [0.1.9] - 2026-12-14
 
 ### 新增
 
 - `wasmJs` 目标（Web / Wasm）：`wasmJsMain` 继承 `skikoMain`，Skiko 那套 `RuntimeEffect` / `Image.makeRaster` / `asSkiaBitmap` 实现零改动直接编成浏览器制品，供 NexioUI 的组件画廊在 Web 上原生绘制玻璃。默认开启，`-Psoftglass.wasm=false` 可关（JitPack 发布即关）。
+
+### 构建
+
+- **依赖跟宿主同批升级**：Kotlin `2.5.0`、Compose Multiplatform `1.13.0`；`compileSdk` 提到 `37.1`（1.13 的 AAR 元数据要求），`android { withHostTest {} }` 消掉「commonTest 存在但没开宿主测试」的告警。
+- `compose.foundation` / `compose.ui` / `compose.desktop.currentOs` 在 1.13 全部标废弃：改写成带 `composeVersion` 的显式坐标（jvmTest 用 `ui` + `foundation` 顶替 `desktop.currentOs`，同样带全平台 skiko 二进制）。
+- `PaintBlur.android.kt`：`Paint.asFrameworkPaint()` 在 1.13 提为废弃错误，改用官方等价扩展 `nativePaint`（`ReplaceWith` 指向它），不再需要压废弃告警；`GlassShaderProgram.skiko.kt` 上多余的 `skiaCanvas` 抑制同步删掉。
+- **AGP `9.5.3` / Gradle `9.9.3`**：与宿主同一批；AGP 9.5 默认要 NDK `28.2.13676358`，缺了会跳过所有 .so 的 strip。
+- **jvmTest 补图形后端**：显式坐标不带 skiko 原生库，测试一旦碰到 `ColorMatrixColorFilter` 就抛「No Compose UI graphics implementation is registered」——1.13 起后端要宿主显式注册。`jvmTest` 补 `skiko-awt-runtime-all`（版本见 `gradle.properties` 的 `skiko.version`），并把 `effectChainBuildsBlurAndColorControls` 从 `commonTest` 挪到 `jvmTest`，用例开头调一次 `registerSkikoComposeImplementation()`（幂等）。
+- `Test` 任务加 `--enable-native-access=ALL-UNNAMED`，消掉 skiko 在 JDK 24+ 的 restricted-method 警告。
 
 ## [0.1.8] - 2026-12-13
 

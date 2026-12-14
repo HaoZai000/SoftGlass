@@ -1,13 +1,16 @@
 plugins {
-    id("org.jetbrains.kotlin.multiplatform") version "2.4.10"
-    id("com.android.kotlin.multiplatform.library") version "9.4.0"
-    id("org.jetbrains.compose") version "1.12.2"
-    id("org.jetbrains.kotlin.plugin.compose") version "2.4.10"
+    id("org.jetbrains.kotlin.multiplatform") version "2.5.0"
+    id("com.android.kotlin.multiplatform.library") version "9.5.3"
+    id("org.jetbrains.compose") version "1.13.0"
+    id("org.jetbrains.kotlin.plugin.compose") version "2.5.0"
     `maven-publish`
 }
 
 group = "com.haooz.softglass"
-version = providers.gradleProperty("softglass.version").getOrElse("0.1.8")
+version = providers.gradleProperty("softglass.version").getOrElse("0.1.9")
+
+// 必须与 plugins 块里的 Compose 插件版本一致。
+val composeVersion = "1.13.0"
 
 kotlin {
     compilerOptions {
@@ -16,8 +19,15 @@ kotlin {
     }
     android {
         namespace = "com.haooz.softglass"
-        compileSdk = 37
+        // Compose 1.13 的 AAR 元数据要求 compileSdk ≥ 37.1
+        compileSdk {
+            version = release(37) {
+                minorApiLevel = 1
+            }
+        }
         minSdk = 26
+        // commonTest 存在但不声明 host test，AGP 会告警。
+        withHostTest {}
     }
     jvm()
 
@@ -38,16 +48,24 @@ kotlin {
 
     sourceSets {
         commonMain.dependencies {
-            implementation(compose.foundation)
-            implementation(compose.ui)
+            implementation("org.jetbrains.compose.foundation:foundation:$composeVersion")
+            implementation("org.jetbrains.compose.ui:ui:$composeVersion")
         }
         commonTest.dependencies {
             implementation(kotlin("test"))
-            implementation(compose.foundation)
-            implementation(compose.ui)
+            implementation("org.jetbrains.compose.foundation:foundation:$composeVersion")
+            implementation("org.jetbrains.compose.ui:ui:$composeVersion")
         }
         jvmTest.dependencies {
-            implementation(compose.desktop.currentOs)
+            // 显式坐标同样带全平台 skiko 二进制。
+            implementation("org.jetbrains.compose.ui:ui:$composeVersion")
+            implementation("org.jetbrains.compose.foundation:foundation:$composeVersion")
+            // 显式坐标不带 skiko 原生库，测试里只要碰到 Canvas / ColorFilter 就要求
+            // 已注册的图形后端，所以单独补上（版本号见 gradle.properties 的 skiko.version）。
+            implementation(
+                "org.jetbrains.skiko:skiko-awt-runtime-all:" +
+                    providers.gradleProperty("skiko.version").get(),
+            )
         }
 
         // jvm 与 iOS 共用 Skiko 后端。
@@ -94,4 +112,9 @@ publishing {
             }
         }
     }
+}
+
+// skiko 用 System.load 加载本地库；JDK 24+ 不带这个开关会打 restricted method 警告。
+tasks.withType<Test>().configureEach {
+    jvmArgs("--enable-native-access=ALL-UNNAMED")
 }

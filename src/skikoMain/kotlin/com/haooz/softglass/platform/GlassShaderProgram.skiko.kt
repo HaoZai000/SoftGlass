@@ -39,7 +39,6 @@ actual class GlassShaderProgram actual constructor(source: String) {
             GlassBlend.LIGHTEN -> BlendMode.LIGHTEN
             GlassBlend.NORMAL -> BlendMode.SRC_OVER
         }
-        @Suppress("DEPRECATION", "DEPRECATION_ERROR")
         canvas.skiaCanvas.drawRect(Rect.makeWH(width, height), paint)
     }
 }
