@@ -2,6 +2,12 @@
 
 本项目的所有重要变更都会记录在这里。版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [未发布]
+
+### 性能
+
+- `Modifier.continuousSurface` 的 G2 连续曲率圆角由 `clip(shape)` 改为「离屏层 + `DstIn` 路径遮罩」：HWUI 对复杂路径 `clip` 每帧退化为软件裁切遮罩（滚动时单页可达上百次），改后录制指令并集里不再出现 `Threaded SW Clip Mask Render`，卡片上挂的 ripple 等子内容也仍按圆角裁切。`continuousClip` 保持 `clip(shape)`（用于「裁剪 + 外部 background」写法时 `DstIn` 遮不住层外背景）。三处圆角形状改用 `remember` 缓存，零圆角时 `continuousSurface` / `continuousClip` 直接跳过遮罩与裁剪。
+
 ## [0.1.9] - 2026-12-14
 
 ### 新增
