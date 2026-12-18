@@ -23,7 +23,6 @@ import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.Measurable
 import androidx.compose.ui.layout.MeasureResult
 import androidx.compose.ui.layout.MeasureScope
-import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.node.DrawModifierNode
 import androidx.compose.ui.node.GlobalPositionAwareModifierNode
@@ -31,6 +30,7 @@ import androidx.compose.ui.node.LayoutModifierNode
 import androidx.compose.ui.node.ModifierNodeElement
 import androidx.compose.ui.node.ObserverModifierNode
 import androidx.compose.ui.node.invalidateDraw
+import androidx.compose.ui.node.requireDensity
 import androidx.compose.ui.node.observeReads
 import androidx.compose.ui.node.requireGraphicsContext
 import androidx.compose.ui.platform.InspectorInfo
@@ -38,7 +38,6 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
-import androidx.compose.ui.unit.LayoutDirection
 import com.haooz.softglass.backdrop.shadow.Shadow
 import com.haooz.softglass.backdrop.shadow.ShadowElement
 import com.haooz.softglass.glass.GlassMeltAppearance
@@ -53,7 +52,6 @@ import com.haooz.softglass.melt.GlassMeltClock
 import com.haooz.softglass.melt.GlassTransformTracker
 import com.haooz.softglass.melt.GlassMeltRegistry
 import com.haooz.softglass.melt.LocalGlassMeltRegistry
-import com.haooz.softglass.melt.MeltRect
 import com.haooz.softglass.melt.meltCornerRadiusPx
 import com.haooz.softglass.melt.nextGlassMeltToken
 import com.haooz.softglass.platform.isRenderEffectSupported
@@ -69,10 +67,7 @@ val LocalGlassPressLight = staticCompositionLocalOf<GlassPressLightState?> { nul
  * 采样 + 效果链 + 按形状裁剪的玻璃表面。
  *
  * [shadow] 默认开一盏柔和投影，传 `null` 关掉。
- *
- * @param melt 是否参与融球（默认 `false`，不参与；需要融球的组件显式传 `true`）。
- * 开启后任意两块参与融球的玻璃靠近到配置距离内，轮廓 / 倒角 / 折射会融成一个身体；
- * 可用 [com.haooz.softglass.melt.GlassMeltGroup] 圈定一组并覆盖配置。
+ * @param melt 是否参与融球
  * @param bud 水滴链状态：最多 4 颗圆水滴从面板末端冒出并融进主体（搜索框那种效果）。
  */
 @Composable
@@ -148,8 +143,6 @@ private class DrawBackdropElement(
         node.bud = bud
         if (bindingChanged || node.pressLight !== pressLight) {
             node.pressLight = pressLight
-            // 融球绑定可能晚于按压光源建立（如按钮滚动后才出现材质）：换了 binding
-            // 也必须把同一个光源补登记到新 entry，否则邻居读到 null，高光会硬切。
             node.meltBinding?.entry?.updatePressLight(pressLight)
             node.invalidateDraw()
         }
@@ -246,7 +239,6 @@ private class DrawBackdropNode(
 
     private val recordBackdropBlock: DrawScope.() -> Unit = {
         val canvas = drawContext.canvas
-        // 外扩量按整像素落地：采样层尺寸、shader 的 uSize / uShapeRect 都用同一个值
         val pad = padding.toInt().toFloat()
         if (pad != 0f) canvas.translate(pad, pad)
         val custom = onDrawBackdrop
@@ -294,8 +286,6 @@ private class DrawBackdropNode(
     }
 
     override fun ContentDrawScope.draw() {
-        // 采样源重录后必须重画：底栏 / 顶栏 / 设置按钮这类位置不变的元素否则会定格在旧像素上
-        // （例如切主 tab 后底栏仍显示上一页内容）。
         backdrop.contentVersion
         if (effectScope.update(this)) updateEffects()
 
@@ -303,8 +293,6 @@ private class DrawBackdropNode(
             clipToOwnShape { drawCardContents() }
             return
         }
-        // 融球 / 水滴：采样层已经向外多铺了一圈，shader 按并集场把并集以外裁成透明。
-        // 这里不能再按自身 Path 裁，否则桥面和水滴会被切掉；组件自己的内容仍按自身轮廓裁。
         drawBackdropLayer()
         clipToOwnShape {
             onDrawSurface?.invoke(this)
@@ -347,13 +335,11 @@ private class DrawBackdropNode(
 
     override fun onGloballyPositioned(coordinates: LayoutCoordinates) {
         if (!coordinates.isAttached) return
-        // 布局完成即播报形状圆角：邻居在当前帧首次建场前就要拿到正确半径，
-        // 不能等各自 updateEffects 轮询，否则先算的节点会把邻居当成直角矩形。
         val layoutSize = coordinates.size
         if (meltBinding != null && layoutSize.width > 1 && layoutSize.height > 1) {
             val shapeRadius = shapeProvider.innerShape.meltCornerRadiusPx(
                 Size(layoutSize.width.toFloat(), layoutSize.height.toFloat()),
-                Density(effectScope.density),
+                requireDensity(),
             )
             if (shapeRadius > 0f) meltBinding?.entry?.updateRadius(shapeRadius)
         }
@@ -388,7 +374,6 @@ private class DrawBackdropNode(
 
     override fun onObservedReadsChanged() {
         invalidateDrawCache()
-        // 融球状态变化（邻居靠近 / 水滴动画）必须重画，不只是重建效果
         invalidateDraw()
     }
 
@@ -411,8 +396,6 @@ private class DrawBackdropNode(
         val density = effectScope.density
         val shapeRadius = shapeProvider.innerShape.meltCornerRadiusPx(size, Density(density))
         lastMeltRadius = shapeRadius
-        // 先按形状圆角播报自身半径，再查邻居：否则同帧先算的节点会读到邻居初始半径 0，
-        // 两块玻璃拿到的并集场不一致，颈部就会各融各的。
         if (shapeRadius > 0f) meltBinding?.entry?.updateRadius(shapeRadius)
         val frame = buildMeltFrame(size, density, shapeRadius)
         val meltPad = if (frame != null) meltPaddingPx(effectScope, density) else 0f
@@ -423,9 +406,7 @@ private class DrawBackdropNode(
             appliedRadius = LiveShaderBuildScope.appliedRadius
             appliedAppearance = LiveShaderBuildScope.appliedAppearance
         }
-        // 自己实际吃的风格写入注册表，邻居下一帧就能拿到同一份外观做颈部混合。
         if (appliedAppearance != null) meltBinding?.entry?.updateAppearance(appliedAppearance)
-        // 邻居用的 G2 几何必须和本节点 shader 实际吃进去的圆角一致（applySoftGlass 默认 radiusPx = 短边一半）
         val useRadius = if (appliedRadius.isFinite() && appliedRadius > 0f) appliedRadius else shapeRadius
         meltBinding?.entry?.updateRadius(useRadius)
         val effect = effectScope.renderEffect

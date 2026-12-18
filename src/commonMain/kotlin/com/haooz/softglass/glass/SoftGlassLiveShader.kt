@@ -341,16 +341,14 @@ half4 main(float2 fragCoord) {
         glassMaterial = pow(glassMaterial, float4(look.colorPow));
     }
     glassMaterial.rgb = mix(clamp(glassMaterial.rgb, float3(0.0), float3(1.0)), look.glassColor, look.unshade);
-    // 按压光斑按融球成员的局部位置统一叠加，跨颈部时高光也连续。
     glassMaterial.rgb = glassApplyLights(
         glassMaterial.rgb, fragCoord, (uShapeRect.xy + uShapeRect.zw) * 0.5, ws, aw
     );
-    // 融球分界：超出自己半边的像素不画，交给邻居那层；分界带里交叉淡入不露缝
+    float baseAlpha = clamp(look.alpha, 0.0, 1.0) * finalAlpha * coverage;
     if (uMeltCount > 0.5) {
-        glassMaterial.a *= glassMeltCover(p, halfSize, reach);
+        glassMaterial.a *= glassMeltCover(p, halfSize, reach, baseAlpha);
     }
-    // 空内容处 coverage 为 0：整块玻璃透明，透出真实背景，而不是画成纯黑
-    glassMaterial.a *= clamp(look.alpha, 0.0, 1.0) * finalAlpha * coverage;
+    glassMaterial.a *= baseAlpha;
 
     return half4(glassMaterial.rgb * glassMaterial.a, glassMaterial.a);
 }

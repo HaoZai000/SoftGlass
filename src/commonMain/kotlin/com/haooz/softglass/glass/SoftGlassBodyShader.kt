@@ -234,11 +234,11 @@ half4 main(float2 fragCoord) {
         glassMaterial = pow(glassMaterial, float4(uColorPow));
     }
     glassMaterial.rgb = mix(clamp(glassMaterial.rgb, float3(0.0), float3(1.0)), uGlassColor.rgb, uUnshade);
-    // 融球分界：只画离自己更近的半边，分界带里与邻居交叉淡入
+    float baseAlpha = uAlpha * finalAlpha;
     if (uMeltCount > 0.5) {
-        glassMaterial.a *= glassMeltCover(p, halfSize, reach);
+        glassMaterial.a *= glassMeltCover(p, halfSize, reach, baseAlpha);
     }
-    glassMaterial.a *= uAlpha * finalAlpha;
+    glassMaterial.a *= baseAlpha;
 
     return half4(glassMaterial.rgb * glassMaterial.a, glassMaterial.a);
 }

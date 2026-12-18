@@ -357,30 +357,23 @@ float glassMeltField(float2 p, float2 halfSize, float reach, out float2 nrm, out
 // 单个邻居的分界系数（root 像素系）：先用 round-box 场粗判，只有分界带里才解邻居的精确 G2 场。
 float glassCoverTerm(float2 P, float selfSdW, float4 box, float4 shape, float4 xf,
         float4 ga, float4 gb, float4 gc, float4 gd, float4 ge, float4 gf, float4 gg,
-        float fade, float reach) {
+        float fade, float reach, float baseAlpha) {
     float rough = glassRoundBox(P - box.xy, box.zw * max(abs(xf.xy), float2(1e-3)), shape.x);
     float approx = selfSdW - rough;
     float band = fade + 12.0;
-    if (shape.z > 0.5) {
-        // 邻居画在本层之上：本层（下层）只画到分界线再压过去一点
-        if (approx > band + 2.0) return 0.0;
-        if (approx < -band) return 1.0;
-    } else {
-        // 本层在上：只在分界带里交叉淡入
-        if (approx > band) return 0.0;
-        if (approx < -band) return 1.0;
-    }
+    if (approx > band) return 0.0;
+    if (approx < -band) return 1.0;
     float2 nn;
     float d = glassNeighborSd(P, box, shape, xf, ga, gb, gc, gd, ge, gf, gg, reach, nn);
     float side = selfSdW - d;
-    // smoothstep 必须 edge0 < edge1（反着传在 SkSL 里行为未定义，会退化成硬切并在分界处露缝）。
-    // side 越小离自己越近：上层在自己这一侧 alpha=1，越过中线在 ±fade 带内平滑淡出。
-    return shape.z > 0.5 ? step(side, fade + 2.0) : 1.0 - smoothstep(-fade, fade, side);
+    if (shape.z > 0.5) {
+        float cN = smoothstep(-fade, fade, side);
+        return clamp((1.0 - cN) / max(1.0 - baseAlpha * cN, 1e-5), 0.0, 1.0);
+    }
+    return 1.0 - smoothstep(-fade, fade, side);
 }
 
-// 分界（root 像素系）：每块玻璃只画离自己更近的半边；上层在分界带里交叉淡入，下层多压一点盖住缝。
-// shape.z = 邻居画在本层之上。自身场与邻居场和主并集同一坐标系，两层分界严格互补。
-float glassMeltCover(float2 p, float2 halfSize, float reach) {
+float glassMeltCover(float2 p, float2 halfSize, float reach, float baseAlpha) {
     float2 S = max(abs(uSelfXform.xy), float2(1e-3));
     float D = max(uSelfXform.z, 1e-3);
     float2 P = p * S;
@@ -389,31 +382,25 @@ float glassMeltCover(float2 p, float2 halfSize, float reach) {
     float cover = 1.0;
     if (uMeltCount > 0.5) {
         cover *= glassCoverTerm(P, selfSdW, uMeltBox0, uMeltShape0, uMeltXform0,
-            uNearA0, uNearB0, uNearC0, uNearD0, uNearE0, uNearF0, uNearG0, uMeltFade, reach);
+            uNearA0, uNearB0, uNearC0, uNearD0, uNearE0, uNearF0, uNearG0, uMeltFade, reach, baseAlpha);
     }
     if (uMeltCount > 1.5) {
         cover *= glassCoverTerm(P, selfSdW, uMeltBox1, uMeltShape1, uMeltXform1,
-            uNearA1, uNearB1, uNearC1, uNearD1, uNearE1, uNearF1, uNearG1, uMeltFade, reach);
+            uNearA1, uNearB1, uNearC1, uNearD1, uNearE1, uNearF1, uNearG1, uMeltFade, reach, baseAlpha);
     }
     if (uMeltCount > 2.5) {
         cover *= glassCoverTerm(P, selfSdW, uMeltBox2, uMeltShape2, uMeltXform2,
-            uNearA2, uNearB2, uNearC2, uNearD2, uNearE2, uNearF2, uNearG2, uMeltFade, reach);
+            uNearA2, uNearB2, uNearC2, uNearD2, uNearE2, uNearF2, uNearG2, uMeltFade, reach, baseAlpha);
     }
     if (uMeltCount > 3.5) {
         cover *= glassCoverTerm(P, selfSdW, uMeltBox3, uMeltShape3, uMeltXform3,
-            uNearA3, uNearB3, uNearC3, uNearD3, uNearE3, uNearF3, uNearG3, uMeltFade, reach);
+            uNearA3, uNearB3, uNearC3, uNearD3, uNearE3, uNearF3, uNearG3, uMeltFade, reach, baseAlpha);
     }
     return cover;
 }
 """
 
-/**
- * 液态玻璃折射位移场：沿外法线向内采样，剖面 `1 - sqrt(1 - t²)`。
- *
- * 法线取自精确 G2 场，曲率连续，无需放宽梯度半径补偿。
- * 硬切位置 `uLiquid1.y`（edgePow = 4 时约 0.564×edgeWidth）内折射带高须卡在其内，
- * 边光 / 反射须由 `liquidEdgeGate` 收到 0，以免内区边界出现折射硬边。
- */
+/** 液态玻璃折射位移场：沿外法线向内采样 */
 internal val GLASS_LIQUID = """
 uniform float4 uLiquid0;
 uniform float4 uLiquid1;
