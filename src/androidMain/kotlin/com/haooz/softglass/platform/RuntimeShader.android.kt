@@ -19,7 +19,6 @@ fun GlassRuntimeShader.asAndroidRuntimeShader(): android.graphics.RuntimeShader 
 internal class AndroidGlassRuntimeShader(val shader: android.graphics.RuntimeShader) : GlassRuntimeShader {
 
     private val uniforms = UniformCache()
-
     override fun setFloatUniform(name: String, value: Float) {
         if (uniforms.setFloat1(name, value)) shader.setFloatUniform(name, value)
     }

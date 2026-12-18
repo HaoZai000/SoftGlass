@@ -22,23 +22,28 @@ import androidx.compose.ui.unit.IntSize
 import com.haooz.softglass.internal.ShapeProvider
 import com.haooz.softglass.internal.blur
 import com.haooz.softglass.internal.recordLayer
+import com.haooz.softglass.melt.GlassMeltBinding
+import com.haooz.softglass.melt.NeighborBox
 import kotlin.math.ceil
 
 /**
  * 投影绘制节点：按形状录一层模糊轮廓，再用 Clear 挖掉内部，只留外圈落在玻璃下方。
  *
  * 形状与玻璃共用同一个 [ShapeProvider]，轮廓永远贴着玻璃边，不需要调用方另传形状。
+ * 融球时邻居的圆角矩形也从本层投影里挖掉，否则后画的邻居投影会盖到前一块的桥面玻璃上。
  */
 internal class ShadowElement(
     val shapeProvider: ShapeProvider,
     val shadow: () -> Shadow?,
+    val meltBinding: GlassMeltBinding? = null,
 ) : ModifierNodeElement<ShadowNode>() {
 
-    override fun create(): ShadowNode = ShadowNode(shapeProvider, shadow)
+    override fun create(): ShadowNode = ShadowNode(shapeProvider, shadow, meltBinding)
 
     override fun update(node: ShadowNode) {
         node.shapeProvider = shapeProvider
         node.shadow = shadow
+        node.meltBinding = meltBinding
         node.invalidateDraw()
     }
 
@@ -46,6 +51,7 @@ internal class ShadowElement(
         name = "shadow"
         properties["shapeProvider"] = shapeProvider
         properties["shadow"] = shadow
+        properties["meltBinding"] = meltBinding
     }
 
     // 与 drawBackdrop 一致按形状值比较：每次组合都会新建 ShapeProvider 实例，
@@ -55,12 +61,14 @@ internal class ShadowElement(
         if (other !is ShadowElement) return false
         if (shapeProvider.innerShape != other.shapeProvider.innerShape) return false
         if (shadow != other.shadow) return false
+        if (meltBinding !== other.meltBinding) return false
         return true
     }
 
     override fun hashCode(): Int {
         var result = shapeProvider.innerShape.hashCode()
         result = 31 * result + shadow.hashCode()
+        result = 31 * result + (meltBinding?.hashCode() ?: 0)
         return result
     }
 }
@@ -68,6 +76,7 @@ internal class ShadowElement(
 internal class ShadowNode(
     var shapeProvider: ShapeProvider,
     var shadow: () -> Shadow?,
+    var meltBinding: GlassMeltBinding? = null,
 ) : DrawModifierNode, Modifier.Node() {
 
     // 投影自带一层离屏录制的图层，不需要框架再帮忙无效化。
@@ -84,6 +93,7 @@ internal class ShadowNode(
     private var recordedOffsetX = Float.NaN
     private var recordedOffsetY = Float.NaN
     private var recordedColor: Color? = null
+    private var recordedNeighborBoxes: List<NeighborBox> = emptyList()
 
     override fun ContentDrawScope.draw() {
         val shadow = shadow() ?: return drawContent()
@@ -100,6 +110,8 @@ internal class ShadowNode(
                 ceil(size.height + radius * 4f + offsetY).toInt(),
             )
             val outline = shapeProvider.shape.createOutline(size, layoutDirection, density)
+            val neighborBoxes = meltBinding?.neighborBoxesLocal(size.width, size.height, density.density)
+                ?: emptyList()
 
             val changed = needsRecord ||
                 outline !== recordedOutline ||
@@ -107,7 +119,8 @@ internal class ShadowNode(
                 radius != recordedRadius ||
                 offsetX != recordedOffsetX ||
                 offsetY != recordedOffsetY ||
-                shadow.color != recordedColor
+                shadow.color != recordedColor ||
+                neighborBoxes != recordedNeighborBoxes
 
             if (changed) {
                 needsRecord = false
@@ -117,6 +130,7 @@ internal class ShadowNode(
                 recordedOffsetX = offsetX
                 recordedOffsetY = offsetY
                 recordedColor = shadow.color
+                recordedNeighborBoxes = neighborBoxes
 
                 configurePaint(shadow)
 
@@ -126,6 +140,10 @@ internal class ShadowNode(
                         canvas.drawOutline(outline, paint)
                         canvas.translate(-offsetX, -offsetY)
                         canvas.drawOutline(outline, shadowMaskPaint)
+                        // 融球：邻居所在区域也挖空，后画的投影不会盖到前一块的桥面
+                        for (b in neighborBoxes) {
+                            canvas.drawRoundRect(b.left, b.top, b.right, b.bottom, b.radius, b.radius, shadowMaskPaint)
+                        }
                         canvas.translate(offsetX, offsetY)
                     }
                 }
@@ -160,6 +178,7 @@ internal class ShadowNode(
         recordedOutline = null
         recordedSize = IntSize.Zero
         recordedColor = null
+        recordedNeighborBoxes = emptyList()
     }
 
     private fun DrawScope.configurePaint(shadow: Shadow) {

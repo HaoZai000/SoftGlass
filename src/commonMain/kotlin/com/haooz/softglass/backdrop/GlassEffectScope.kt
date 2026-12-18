@@ -45,8 +45,12 @@ internal abstract class GlassEffectScopeImpl : GlassEffectScope {
         return changed
     }
 
-    fun applyEffects(effects: GlassEffectScope.() -> Unit) {
-        padding = 0f
+    /**
+     * 求值效果链。basePadding 是调用方预置的外扩（融球采样层要多铺出桥面 / 水滴的空间），
+     * blur 等效果只会把它撑大、不会把它缩回去。
+     */
+    fun applyEffects(basePadding: Float = 0f, effects: GlassEffectScope.() -> Unit) {
+        padding = basePadding.coerceAtLeast(0f)
         renderEffect = null
         effects()
     }

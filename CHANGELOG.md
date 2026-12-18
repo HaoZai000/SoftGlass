@@ -4,6 +4,16 @@
 
 ## [未发布]
 
+### 新增
+
+- **融球（metaball）**：**按需开启**（`drawBackdrop(melt = true)` / `softGlass(meltEnabled = true)`）——参与融球的柔光组件间隙小于 `GlassMeltConfig.reach`（默认 8dp，最近 4 个邻居）时轮廓、倒角、折射与高光融成一个身体，分开时拉丝断开；不需要包 `GlassMeltGroup`，重叠的层（弹窗盖面板、按钮嵌卡片）不参与，孤立玻璃无邻居时零额外开销。`GlassMeltGroup` 用来圈定一组 / 换配置 / `enabled = false` 关闭子树。`softGlass` 未传 `melt` 时自动接入（`composed` 取句柄）。smin 混梯度保持原长不归一化，消除颈部鞍点的折射尖折痕；并集场统一在 root 像素系计算，节点按实时 `boundsInRoot()` 几何与缩放参与（`graphicsLayer` 按压拉伸 / 拖拽位移不再错位），新增 `Modifier.glassTransform` 在图层变换时通知融球重算，`drawBackdrop` 的 `layerBlock` 自动接入。两套 shader（`SOFT_GLASS_LIVE_SHADER` / 主体 shader）都把自身 G2 场、水滴圆与邻居玻璃场做 smooth-min 并集，法线按同一权重混合；邻居用与自己完全相同的 G2 几何（每邻居 28 个 float，`uNearA..G`）而不是圆角矩形近似，桥面分界带里没有颜色缝；绘制层按 `reach/2 + 4px` 外扩、采样层放开 clamp 让桥面采到面板外内容；每个融球节点独立 shader 实例避免 uniform 互相覆盖。`softGlass` 用 `rememberGlassMeltBinding()` 传 `melt`。
+- **水滴链**：`rememberGlassBudState` + `Modifier.drawBackdrop(..., bud = ...)` / `Modifier.softGlass(..., bud = ...)`，最多 4 颗圆水滴从面板末端依次冒出、收回时融回，软度随冒出进度衰减；弹簧为闭式解 `stepSpring`（与 liquid-glass 搜索框同参数），`Modifier.glassBudRide(state, index)` 让水滴里的图标 / 内容跟着走。
+
+### 变更
+
+- `Modifier.drawBackdrop` 变为 `@Composable`，新增 `melt: Boolean = false`（默认关闭，参与融球需显式传 `true`）与 `bud: GlassBudState? = null` 参数；`softGlass` 新增 `meltEnabled: Boolean = false`；`GlassMeltGroup(config = GlassMeltConfig(enabled = false))` 可关闭子树融球。
+- `Modifier.softGlass` 新增 `melt: GlassMeltBinding? = null` 与 `bud: GlassBudState? = null` 参数；投影层在融球时会把邻居轮廓一起挖空，避免邻居投影盖住桥面。
+
 ### 性能
 
 - `Modifier.continuousSurface` 的 G2 连续曲率圆角由 `clip(shape)` 改为「离屏层 + `DstIn` 路径遮罩」：HWUI 对复杂路径 `clip` 每帧退化为软件裁切遮罩（滚动时单页可达上百次），改后录制指令并集里不再出现 `Threaded SW Clip Mask Render`，卡片上挂的 ripple 等子内容也仍按圆角裁切。`continuousClip` 保持 `clip(shape)`（用于「裁剪 + 外部 background」写法时 `DstIn` 遮不住层外背景）。三处圆角形状改用 `remember` 缓存，零圆角时 `continuousSurface` / `continuousClip` 直接跳过遮罩与裁剪。

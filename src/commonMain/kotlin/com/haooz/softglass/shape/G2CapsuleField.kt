@@ -211,36 +211,40 @@ object G2CapsuleField {
 
     /** 折叠系下的有符号距离场，依赖 `uCapEdge`/`uCapBez`/`uCapA`/`uCapR`。 */
     const val SDF_GLSL: String = """
-float capsuleEndSd(float2 q, out float2 nrm) {
+float capsuleEndSdP(float2 q, float capR, float capEdge, float4 capBez, float2 capA, out float2 nrm) {
     float best = 1e20;
     float2 bq = float2(0.0);
     float2 bn = float2(0.0, 1.0);
-    float r = uCapR;
+    float r = capR;
 
     // 直边 y = r
-    g2Offer(q, float2(max(q.x, uCapEdge), r), float2(0.0, 1.0), best, bq, bn);
+    g2Offer(q, float2(max(q.x, capEdge), r), float2(0.0, 1.0), best, bq, bn);
 
-    // 肩部贝塞尔：(uCapEdge, r) → uCapA
+    // 肩部贝塞尔：(capEdge, r) → capA
     float2 hit;
     float2 tan;
-    g2CubicHit(q, float2(uCapEdge, r), uCapBez.xy, uCapBez.zw, uCapA, hit, tan);
+    g2CubicHit(q, float2(capEdge, r), capBez.xy, capBez.zw, capA, hit, tan);
     g2Offer(q, hit, float2(tan.y, -tan.x) / max(length(tan), 1e-6), best, bq, bn);
 
-    // 端点圆弧：uCapA → (-r, 0)，圆心在端心
+    // 端点圆弧：capA → (-r, 0)，圆心在端心
     float rr = max(length(q), 1e-6);
     float2 ae = float2(-r, 0.0);
-    bool inSpan = (uCapA.x * q.y - uCapA.y * q.x) >= 0.0 &&
+    bool inSpan = (capA.x * q.y - capA.y * q.x) >= 0.0 &&
         (q.x * ae.y - q.y * ae.x) >= 0.0;
     if (inSpan) {
         g2Offer(q, q / rr * r, q / rr, best, bq, bn);
-    } else if (length(q - uCapA) <= length(q - ae)) {
-        g2Offer(q, uCapA, q / rr, best, bq, bn);
+    } else if (length(q - capA) <= length(q - ae)) {
+        g2Offer(q, capA, q / rr, best, bq, bn);
     } else {
         g2Offer(q, ae, q / rr, best, bq, bn);
     }
 
     nrm = bn;
     return dot(q - bq, bn) < 0.0 ? -best : best;
+}
+
+float capsuleEndSd(float2 q, out float2 nrm) {
+    return capsuleEndSdP(q, uCapR, uCapEdge, uCapBez, uCapA, nrm);
 }
 """
 }

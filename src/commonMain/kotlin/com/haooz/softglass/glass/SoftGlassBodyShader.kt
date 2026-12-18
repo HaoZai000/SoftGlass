@@ -1,9 +1,11 @@
 package com.haooz.softglass.glass
 
 /** 静态壁纸路径的主体 shader：几何 SDF + 金字塔采样 + 调色 + 倒角剖面与光照。 */
-val SOFT_GLASS_BODY_SHADER = GLASS_SDF + GLASS_LIQUID + """
+val SOFT_GLASS_BODY_SHADER = GLASS_SDF + GLASS_MELT + GLASS_LIQUID + """
 uniform float2 uSize;
 uniform float2 uOrigin;
+// 面板中心在绘制层里的坐标：非融球时就是 uSize / 2，融球时绘制层向四周外扩，中心随之后移。
+uniform float2 uPanelCenter;
 
 uniform shader uWallpaperA;
 uniform shader uWallpaperB;
@@ -121,9 +123,9 @@ float4 processLighting(float4 color, float3 normal, float x, float falloffEnd) {
 float3 sampleLiquid(float2 texPx, float texK, float2 p, float2 halfSize, float2 nrm, float sd) {
     float2 offset = liquidRefractOffset(p, nrm, sd) * texK;
     float2 base = texPx + offset;
-    if (uLiquidDispersion <= 0.0) { return sampleLevel(base); }
+    if (uLiquid1.x <= 0.0) { return sampleLevel(base); }
 
-    float2 spread = offset * (uLiquidDispersion * (p.x * p.y) / max(halfSize.x * halfSize.y, 1e-3));
+    float2 spread = offset * (uLiquid1.x * (p.x * p.y) / max(halfSize.x * halfSize.y, 1e-3));
     float3 c = float3(0.0);
     float3 s0 = sampleLevel(base + spread);
     c.r += s0.r / 3.5;
@@ -144,9 +146,15 @@ float3 sampleLiquid(float2 texPx, float texK, float2 p, float2 halfSize, float2 
 
 half4 main(float2 fragCoord) {
     float2 halfSize = uSize * 0.5;
-    float2 p = fragCoord - halfSize;
+    float2 p = fragCoord - uPanelCenter;
     float2 nrm;
-    float sd = glassSd(p, halfSize, uEdgePx + 2.0, nrm);
+    float reach = uEdgePx + 2.0;
+    float sd;
+    if (uMeltCount > 0.5 || uDropCount > 0.5) {
+        float4 aw; sd = glassMeltField(p, halfSize, reach, nrm, aw);
+    } else {
+        sd = glassSd(p, halfSize, reach, nrm);
+    }
     if (sd > 0.0) { return half4(0.0); }
 
     float x = clamp(-sd / max(uEdgePx, 1e-3), 0.0, 1.0);
@@ -185,7 +193,7 @@ half4 main(float2 fragCoord) {
     float3 refractionCol;
     if (inner) {
         refractionCol = sampleLevel(texPx);
-    } else if (uLiquid > 0.5) {
+    } else if (uLiquid0.x > 0.5) {
         refractionCol = sampleLiquid(texPx, texK, p, halfSize, nrm, sd);
     } else {
         float ior = uIOR + 0.2 * uHit;
@@ -214,7 +222,7 @@ half4 main(float2 fragCoord) {
 
     float4 glassMaterial = processGlassColor(materialRgb, bigCol);
 
-    float tEdge = smoothstep(0.0, 1.0, fragCoord.y / max(uSize.y, 1.0));
+    float tEdge = smoothstep(0.0, 1.0, (fragCoord.y - (uPanelCenter.y - halfSize.y)) / max(uSize.y, 1.0));
     glassMaterial.rgb += tEdge * tEdge * uInnerBottom;
 
     if (!inner && uEdgeHighlight > 0.5) {
@@ -226,6 +234,10 @@ half4 main(float2 fragCoord) {
         glassMaterial = pow(glassMaterial, float4(uColorPow));
     }
     glassMaterial.rgb = mix(clamp(glassMaterial.rgb, float3(0.0), float3(1.0)), uGlassColor.rgb, uUnshade);
+    // 融球分界：只画离自己更近的半边，分界带里与邻居交叉淡入
+    if (uMeltCount > 0.5) {
+        glassMaterial.a *= glassMeltCover(p, halfSize, reach);
+    }
     glassMaterial.a *= uAlpha * finalAlpha;
 
     return half4(glassMaterial.rgb * glassMaterial.a, glassMaterial.a);

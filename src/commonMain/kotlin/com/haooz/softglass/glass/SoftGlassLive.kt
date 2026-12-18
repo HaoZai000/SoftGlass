@@ -55,7 +55,7 @@ fun GlassRuntimeShader.applySoftGlass(
     density: Float = GlassEnvironment.density,
     padding: Float = LiveShaderBuildScope.panelPadding,
 ) {
-    if (width <= 0f || height <= 0f) return
+    if (!(width > 0f) || !(height > 0f) || width.isNaN() || height.isNaN()) return
     // 外扩按整像素落地，与 DrawBackdrop 里建采样层时同一口径
     val pad = padding.coerceAtLeast(0f).toInt().toFloat()
     // 面板在采样层里的矩形：没外扩时就是整层，外扩后贴在中间
@@ -71,6 +71,8 @@ fun GlassRuntimeShader.applySoftGlass(
 
     setFloatUniform("uShapeRect", shapeLeft, shapeTop, shapeRight, shapeBottom)
     val r = (radiusPx ?: half).coerceIn(0f, half)
+    // 记下 shader 实际用的 G2 圆角：融球时邻居要拿同一份几何，字段数值才能逐位一致
+    LiveShaderBuildScope.recordAppliedRadius(r)
     val shapeW = shapeRight - shapeLeft
     val shapeH = shapeBottom - shapeTop
     // 角部控制点与裁剪 Path 同源，shader 只读这组数，不自带圆角定义
@@ -88,51 +90,83 @@ fun GlassRuntimeShader.applySoftGlass(
     setFloatUniform("uCapBez", cap.bezierUniform)
     setFloatUniform("uCapA", cap.arcStartUniform)
 
-    setFloatUniform("uEdgePx", edgePx)
-    setFloatUniform("uEdgePow", style.edgePow)
-    setFloatUniform("uInvEdgePow", 1f / style.edgePow.coerceAtLeast(0.05f))
-    setFloatUniform("uThicknessPx", style.thickness * style.refractionScale)
-    setFloatUniform("uReflectOffsetPx", if (refractionOn) style.reflectOffset else 0f)
-    // 液态玻璃只替换折射位移场；lens 以 dp 计，按 density 换算 px，带高封顶在 inner 边界内
+    // 液态玻璃只替换折射位移场；lens 以 dp 计，按 density 换算 px，带高封顶在 inner 边界内。
+    // 标量配置合并进 uCfg0..6 / uLiquid0..1：Android RuntimeShader 的 uniform 数有上限。
     val lens = style.liquidLens
     val liquidOn = style.liquidRefraction && refractionOn
     val liquidInnerX = liquidBandLimitRatio(style.edgePow)
-    setFloatUniform("uLiquid", if (liquidOn) 1f else 0f)
+    val liquidHeight = (lens.refractionHeight.value * density)
+        .coerceAtMost(liquidInnerX * style.edgeWidth)
+        .coerceAtLeast(1f)
+    val liquidAmount = lens.refractionAmount.value * density * style.refractionScale.coerceAtLeast(0f)
     setFloatUniform(
-        "uLiquidHeightPx",
-        (lens.refractionHeight.value * density)
-            .coerceAtMost(liquidInnerX * style.edgeWidth)
-            .coerceAtLeast(1f),
+        "uLiquid0",
+        if (liquidOn) 1f else 0f,
+        liquidHeight,
+        liquidAmount,
+        if (lens.depthEffect) 1f else 0f,
     )
     setFloatUniform(
-        "uLiquidAmountPx",
-        lens.refractionAmount.value * density * style.refractionScale.coerceAtLeast(0f),
+        "uLiquid1",
+        lens.chromaticAberration.coerceAtLeast(0f),
+        liquidInnerX,
+        0f,
+        0f,
     )
-    setFloatUniform("uLiquidDepth", if (lens.depthEffect) 1f else 0f)
-    setFloatUniform("uLiquidDispersion", lens.chromaticAberration.coerceAtLeast(0f))
-    setFloatUniform("uLiquidInnerX", liquidInnerX)
-    setFloatUniform("uIOR", style.refractIOR)
-    setFloatUniform("uReflStrength", style.reflectionStrength)
-    setFloatUniform("uReflLighten", style.reflectionLighten)
-    setFloatUniform("uColorPow", style.colorPow)
-    setFloatUniform("uAlpha", style.alpha)
-    setFloatUniform("uInnerBottom", style.innerBottom)
-    setFloatUniform("uEdgeHighlight", if (style.edgeHighlight) 1f else 0f)
-    setFloatUniform("uLightFalloff", style.edgeLightFalloff.coerceIn(0f, 1f))
-    setFloatUniform("uUnshade", style.unshade)
-    setFloatUniform("uUsePowGate", if (style.usePowGate) 1f else 0f)
-
+    setFloatUniform(
+        "uCfg0",
+        edgePx,
+        style.edgePow,
+        1f / style.edgePow.coerceAtLeast(0.05f),
+        style.thickness * style.refractionScale,
+    )
+    setFloatUniform(
+        "uCfg1",
+        if (refractionOn) style.reflectOffset else 0f,
+        style.refractIOR,
+        style.reflectionStrength,
+        style.reflectionLighten,
+    )
+    setFloatUniform(
+        "uCfg2",
+        style.colorPow,
+        style.alpha,
+        style.innerBottom,
+        if (style.edgeHighlight) 1f else 0f,
+    )
     val ld = style.lightDirection
     setFloatUniform("uLightDir", ld.first, ld.second, ld.third)
     val cosA = cos(style.lightAngleRange * PI.toFloat() * 0.5f)
-    setFloatUniform("uAngleK", 0.5f / sqrt((1f - cosA).coerceAtLeast(1e-6f)))
-    setFloatUniform("uLightIntensity", style.lightIntensity)
-    setFloatUniform("uLightOpposite", style.lightOppositeIntensity)
-    setFloatUniform("uNmlZAAThreshold", smooth5Vertical(3f / edgePx.coerceAtLeast(1f)))
-
-    setFloatUniform("uDarker", style.darker)
-    val dc = style.darkerColor
-    setFloatUniform("uDarkerColor", dc.red, dc.green, dc.blue)
+    val angleK = 0.5f / sqrt((1f - cosA).coerceAtLeast(1e-6f))
+    setFloatUniform(
+        "uCfg3",
+        style.edgeLightFalloff.coerceIn(0f, 1f),
+        angleK,
+        style.lightIntensity,
+        style.lightOppositeIntensity,
+    )
+    setFloatUniform(
+        "uCfg4",
+        smooth5Vertical(3f / edgePx.coerceAtLeast(1f)),
+        style.darker,
+        style.luminanceAmount,
+        style.saturation,
+    )
+    setFloatUniform(
+        "uCfg5",
+        style.brightness,
+        style.bgColorSaturation,
+        style.bgColorBrightness,
+        style.innerColorWhite,
+    )
+    setFloatUniform(
+        "uCfg6",
+        style.innerColorMix,
+        style.burn,
+        style.unshade,
+        if (style.usePowGate) 1f else 0f,
+    )
+    setFloatUniform("uDarkerColor", style.darkerColor.red, style.darkerColor.green, style.darkerColor.blue)
     setFloatUniform("uDarkerRange", style.darkerRange.first, style.darkerRange.second)
     val lc = style.luminanceValues
     setFloatUniform(
@@ -142,17 +176,17 @@ fun GlassRuntimeShader.applySoftGlass(
         lc.getOrElse(2) { 0f },
         lc.getOrElse(3) { 1f },
     )
-    setFloatUniform("uLuminanceAmount", style.luminanceAmount)
-    setFloatUniform("uSaturation", style.saturation)
-    setFloatUniform("uBrightness", style.brightness)
-    setFloatUniform("uBgSat", style.bgColorSaturation)
-    setFloatUniform("uBgBri", style.bgColorBrightness)
-    setFloatUniform("uInnerWhite", style.innerColorWhite)
-    setFloatUniform("uInnerMix", style.innerColorMix)
     setFloatUniform("uBodyDensity", style.bodyDensity.coerceIn(0f, 1f))
-    setFloatUniform("uBurn", style.burn)
     val gc = style.glassColor
     setFloatUniform("uGlassColor", gc.red, gc.green, gc.blue, style.glassColorMix)
+
+    val appearance = style.toGlassMeltAppearance()
+    LiveShaderBuildScope.recordAppliedAppearance(appearance)
+
+    // 融球：不在融球组且没有水滴时 frame 为 null，uniform 全部归零，shader 走原路径。
+    // 融球开启时 uMeltBleed = 采样层外扩量，允许桥面 / 水滴采到面板外那一圈真实内容。
+    val meltFrame = LiveShaderBuildScope.meltFrame
+    applyMeltUniforms(meltFrame, bleedPx = if (meltFrame != null) pad else 0f, selfAppearance = appearance)
 }
 
 /**

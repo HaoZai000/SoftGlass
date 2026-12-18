@@ -1,19 +1,28 @@
 package com.haooz.softglass.glass
 
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.IntSize
+import com.haooz.softglass.melt.GlassBudState
+import com.haooz.softglass.melt.GlassMeltBinding
+import com.haooz.softglass.melt.glassMeltGeometryInvalidator
+import com.haooz.softglass.melt.MeltRect
+import com.haooz.softglass.melt.rememberGlassMeltBinding
 import com.haooz.softglass.platform.GlassBlend
 import com.haooz.softglass.platform.GlassShaderProgram
 import com.haooz.softglass.shape.G2CapsuleField
 import com.haooz.softglass.shape.G2CornerField
 import com.haooz.softglass.shape.G2FieldCache
 import kotlin.math.PI
+import kotlin.math.ceil
 import kotlin.math.cos
+import kotlin.math.max
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
@@ -61,7 +70,15 @@ private object SoftGlassPrograms {
     }
 }
 
-/** 为单个面板绘制柔光玻璃；逐帧只更新 `uOrigin` / `uTexMap` / `uBlendT`。 */
+/**
+ * 为单个面板绘制柔光玻璃；逐帧只更新 `uOrigin` / `uTexMap` / `uBlendT` 与融球帧。
+ *
+ * 融球默认开启：不传 [melt] 时自动挂到所在 [com.haooz.softglass.melt.GlassMeltGroup]，
+ * 不在组里则挂到全局共享注册表，任意柔光控件靠近都能融在一起；重叠层不参与。
+ *
+ * @param melt 融球句柄（`rememberGlassMeltBinding()`）；传 null 自动接入
+ * @param bud 水滴链状态：最多 4 颗圆水滴从面板末端冒出
+ */
 fun Modifier.softGlass(
     backdrop: SoftGlassBackdrop?,
     styleProvider: () -> SoftGlassStyle,
@@ -71,60 +88,150 @@ fun Modifier.softGlass(
     circle: Boolean = false,
     radiusPx: Float? = null,
     redraw: () -> Unit = {},
-): Modifier = drawWithCache {
-    val sizePx = IntSize(size.width.roundToInt(), size.height.roundToInt())
-    val rawRadius = when {
-        circle -> minOf(size.width, size.height) * 0.5f
-        radiusPx != null -> radiusPx
-        else -> styleProvider().cornerRadius.value * density.density
+    melt: GlassMeltBinding? = null,
+    bud: GlassBudState? = null,
+    /** 是否参与融球；默认 false 保持普通柔光玻璃，需要融球的组件显式传 true。 */
+    meltEnabled: Boolean = false,
+): Modifier {
+    if (melt != null) {
+        return softGlassImpl(
+            backdrop, styleProvider, density, origin, texMapProvider,
+            circle, radiusPx, redraw, melt, bud,
+        )
     }
-    val glassRadius = rawRadius.coerceIn(0f, minOf(size.width, size.height) * 0.5f)
-    val surfaceBackdrop = backdrop
+    if (!meltEnabled) {
+        return softGlassImpl(
+            backdrop, styleProvider, density, origin, texMapProvider,
+            circle, radiusPx, redraw, null, bud,
+        )
+    }
+    // 非 composable 入口：用 composed 借一次 remember 拿自动融球句柄（全局注册表或外层 GlassMeltGroup）
+    return composed {
+        val auto = rememberGlassMeltBinding()
+        Modifier.softGlassImpl(
+            backdrop, styleProvider, density, origin, texMapProvider,
+            circle, radiusPx, redraw, auto, bud,
+        )
+    }
+}
 
-    onDrawBehind {
-        redraw()
-
-        val slot = if (surfaceBackdrop != null && sizePx.width > 0) {
-            SoftGlassPrograms.obtain(surfaceBackdrop)
-        } else null
-
-        if (slot == null || surfaceBackdrop == null) {
-            drawRect(Color.White.copy(alpha = 0.14f))
-            return@onDrawBehind
+@Suppress("ComposableModifierFactory", "ModifierFactoryUnreferencedReceiver")
+private fun Modifier.softGlassImpl(
+    backdrop: SoftGlassBackdrop?,
+    styleProvider: () -> SoftGlassStyle,
+    density: Density,
+    origin: () -> Offset,
+    texMapProvider: () -> FloatArray,
+    circle: Boolean,
+    radiusPx: Float?,
+    redraw: () -> Unit,
+    melt: GlassMeltBinding?,
+    bud: GlassBudState?,
+): Modifier {
+    val positioned = if (melt != null) {
+        onGloballyPositioned { melt.entry.onPositioned(it) }.then(Modifier.glassMeltGeometryInvalidator())
+    } else this
+    return positioned.drawWithCache {
+        val sizePx = IntSize(size.width.roundToInt(), size.height.roundToInt())
+        val rawRadius = when {
+            circle -> minOf(size.width, size.height) * 0.5f
+            radiusPx != null -> radiusPx
+            else -> styleProvider().cornerRadius.value * density.density
         }
-        val style = styleProvider()
-        val texMap = texMapProvider()
-        val levels = surfaceBackdrop.levelPair(style.smallBlurRadius * texMap[0])
-        val o = origin()
+        val glassRadius = rawRadius.coerceIn(0f, minOf(size.width, size.height) * 0.5f)
+        val surfaceBackdrop = backdrop
 
-        // 逐绘制写入：尺寸/圆角随动画变化不触发重编译
-        slot.program.applySizeAndRadius(sizePx, glassRadius)
+        onDrawBehind {
+            redraw()
 
-        if (slot.appliedStyle != style ||
-            slot.levelA != levels.a || slot.levelB != levels.b
-        ) {
-            val ok = runCatching {
-                slot.program.applyBodyUniforms(
-                    backdrop = surfaceBackdrop,
-                    style = style,
-                    levelA = levels.a,
-                    levelB = levels.b,
-                    density = density.density,
-                )
-            }.isSuccess
-            if (!ok) {
+            val slot = if (surfaceBackdrop != null && sizePx.width > 0) {
+                SoftGlassPrograms.obtain(surfaceBackdrop)
+            } else null
+
+            if (slot == null || surfaceBackdrop == null) {
                 drawRect(Color.White.copy(alpha = 0.14f))
                 return@onDrawBehind
             }
-            slot.appliedStyle = style
-            slot.levelA = levels.a
-            slot.levelB = levels.b
-        }
-        slot.program.setFloat2("uOrigin", o.x, o.y)
-        slot.program.setFloat4("uTexMap", texMap[0], texMap[1], texMap[2], texMap[3])
-        slot.program.setFloat("uBlendT", levels.t)
-        drawIntoCanvas { canvas ->
-            slot.program.draw(canvas, size.width, size.height, GlassBlend.NORMAL)
+            val style = styleProvider()
+            val texMap = texMapProvider()
+            val levels = surfaceBackdrop.levelPair(style.smallBlurRadius * texMap[0])
+            val o = origin()
+
+            // 逐绘制写入：尺寸/圆角随动画变化不触发重编译
+            slot.program.applySizeAndRadius(sizePx, glassRadius)
+
+            if (slot.appliedStyle != style ||
+                slot.levelA != levels.a || slot.levelB != levels.b
+            ) {
+                val ok = runCatching {
+                    slot.program.applyBodyUniforms(
+                        backdrop = surfaceBackdrop,
+                        style = style,
+                        levelA = levels.a,
+                        levelB = levels.b,
+                        density = density.density,
+                    )
+                }.isSuccess
+                if (!ok) {
+                    drawRect(Color.White.copy(alpha = 0.14f))
+                    return@onDrawBehind
+                }
+                slot.appliedStyle = style
+                slot.levelA = levels.a
+                slot.levelB = levels.b
+            }
+
+            // 融球帧：读 registry / bud 的状态，邻居移动或水滴动一帧就会自动重画
+            val binding = melt
+            val budState = bud
+            binding?.entry?.updateRadius(glassRadius)
+            val meltFrame = if (binding != null || budState != null) {
+                val rect = binding?.entry?.currentRect()
+                val neighbors = if (binding != null && rect != null && sizePx.width > 0) {
+                    binding.neighbors(rect.copy(radius = glassRadius), density.density)
+                } else emptyList()
+                val drops = budState?.frameDrops() ?: emptyList()
+                if (neighbors.isEmpty() && drops.isEmpty()) null
+                else {
+                    val sx = rect?.sx ?: 1f
+                    val sy = rect?.sy ?: 1f
+                    GlassMeltUniforms(
+                        neighbors = neighbors,
+                        drops = drops,
+                        fadePx = 3f * density.density,
+                        selfScaleX = sx,
+                        selfScaleY = sy,
+                        selfDistScale = 0.5f * (sx + sy),
+                    )
+                }
+            } else null
+
+            val meltPad = if (meltFrame != null) {
+                var pad = budState?.paddingPx ?: 0f
+                binding?.let {
+                    pad = max(pad, it.registry.config.reach.value * density.density * 0.5f + 4f)
+                }
+                ceil(pad)
+            } else 0f
+
+            slot.program.applyMeltProgramUniforms(meltFrame)
+
+            slot.program.setFloat4("uTexMap", texMap[0], texMap[1], texMap[2], texMap[3])
+            slot.program.setFloat("uBlendT", levels.t)
+            drawIntoCanvas { canvas ->
+                if (meltPad != 0f) {
+                    canvas.save()
+                    canvas.translate(-meltPad, -meltPad)
+                    slot.program.setFloat2("uPanelCenter", meltPad + size.width * 0.5f, meltPad + size.height * 0.5f)
+                    slot.program.setFloat2("uOrigin", o.x - meltPad, o.y - meltPad)
+                    slot.program.draw(canvas, size.width + meltPad * 2f, size.height + meltPad * 2f, GlassBlend.NORMAL)
+                    canvas.restore()
+                } else {
+                    slot.program.setFloat2("uPanelCenter", size.width * 0.5f, size.height * 0.5f)
+                    slot.program.setFloat2("uOrigin", o.x, o.y)
+                    slot.program.draw(canvas, size.width, size.height, GlassBlend.NORMAL)
+                }
+            }
         }
     }
 }
@@ -142,6 +249,8 @@ private fun GlassShaderProgram.applySizeAndRadius(
     val w = panelSize.width.toFloat()
     val h = panelSize.height.toFloat()
     setFloat2("uSize", w, h)
+    // 默认面板正好铺满绘制层；融球外扩时由 onDrawBehind 按外扩量覆盖
+    setFloat2("uPanelCenter", w * 0.5f, h * 0.5f)
     setFloat("uCapsule", if (isCapsule(radiusPx, w, h)) 1f else 0f)
     val geom = G2FieldCache.corner(radiusPx, w, h)
     setFloat2("uExt", geom.extentH.toFloat(), geom.extentV.toFloat())
@@ -156,6 +265,73 @@ private fun GlassShaderProgram.applySizeAndRadius(
     setFloat("uCapAxis", cap.axisUniform)
     cap.bezierUniform.let { setFloat4("uCapBez", it[0], it[1], it[2], it[3]) }
     cap.arcStartUniform.let { setFloat2("uCapA", it[0], it[1]) }
+}
+
+/**
+ * 主体（静态壁纸）路径的融球 uniform。
+ *
+ * 与实时路径的 [applyMeltUniforms] 同一套命名，只是这边是强类型 program 接口。
+ * 主体 shader 不做采样钳制，没有 uMeltBleed 这个 uniform（会被 SkSL 当死代码裁掉，不能灌）。
+ */
+private fun GlassShaderProgram.applyMeltProgramUniforms(frame: GlassMeltUniforms?) {
+    val neighbors = frame?.neighbors
+    val count = (neighbors?.size ?: 0).coerceAtMost(4)
+    setFloat("uMeltCount", count.toFloat())
+    setFloat4(
+        "uSelfXform",
+        frame?.selfScaleX ?: 1f,
+        frame?.selfScaleY ?: 1f,
+        frame?.selfDistScale ?: 1f,
+        0f,
+    )
+    for (i in 0 until 4) {
+        val n = neighbors?.getOrNull(i)
+        if (i < count && n != null) {
+            setFloat4("uMeltBox$i", n.centerX, n.centerY, n.halfWidth, n.halfHeight)
+            setFloat4(
+                "uMeltShape$i",
+                n.cornerRadius.coerceAtLeast(0f),
+                n.softness.coerceAtLeast(1e-3f),
+                if (n.above) 1f else 0f,
+                0f,
+            )
+            setFloat4("uMeltXform$i", n.scaleX, n.scaleY, n.distScale, 0f)
+            val g = n.geometry
+            if (g.size >= 28) {
+                setFloat4("uNearA$i", g[0], g[1], g[2], g[3])
+                setFloat4("uNearB$i", g[4], g[5], g[6], g[7])
+                setFloat4("uNearC$i", g[8], g[9], g[10], g[11])
+                setFloat4("uNearD$i", g[12], g[13], g[14], g[15])
+                setFloat4("uNearE$i", g[16], g[17], g[18], g[19])
+                setFloat4("uNearF$i", g[20], g[21], g[22], g[23])
+                setFloat4("uNearG$i", g[24], g[25], g[26], g[27])
+            }
+        } else {
+            setFloat4("uMeltBox$i", 0f, 0f, 1f, 1f)
+            setFloat4("uMeltShape$i", 0f, 1f, 0f, 0f)
+            setFloat4("uMeltXform$i", 1f, 1f, 1f, 0f)
+        }
+    }
+    val drops = frame?.drops
+    val dropCount = (drops?.size ?: 0).coerceAtMost(4)
+    setFloat("uDropCount", dropCount.toFloat())
+    for (i in 0 until 4) {
+        val d = drops?.getOrNull(i)
+        if (i < dropCount && d != null) {
+            setFloat4("uDrop$i", d.x, d.y, d.radius.coerceAtLeast(0f), d.softness.coerceAtLeast(1e-3f))
+            setFloat4(
+                "uDropR$i",
+                d.radiusX.coerceAtLeast(0f),
+                d.radiusY.coerceAtLeast(0f),
+                0f,
+                0f,
+            )
+        } else {
+            setFloat4("uDrop$i", 0f, 0f, 0f, 0f)
+            setFloat4("uDropR$i", 0f, 0f, 0f, 0f)
+        }
+    }
+    setFloat("uMeltFade", frame?.fadePx ?: 0f)
 }
 
 /**
@@ -223,17 +399,23 @@ private fun GlassShaderProgram.applyBodyUniforms(
     val lens = style.liquidLens
     val liquidOn = style.liquidRefraction && refractionScale > 0f
     val liquidInnerX = liquidBandLimitRatio(style.edgePow)
-    setFloat("uLiquid", if (liquidOn) 1f else 0f)
-    setFloat(
-        "uLiquidHeightPx",
-        (lens.refractionHeight.value * density)
-            .coerceAtMost(liquidInnerX * style.edgeWidth)
-            .coerceAtLeast(1f),
+    val liquidHeight = (lens.refractionHeight.value * density)
+        .coerceAtMost(liquidInnerX * style.edgeWidth)
+        .coerceAtLeast(1f)
+    setFloat4(
+        "uLiquid0",
+        if (liquidOn) 1f else 0f,
+        liquidHeight,
+        lens.refractionAmount.value * density * refractionScale,
+        if (lens.depthEffect) 1f else 0f,
     )
-    setFloat("uLiquidAmountPx", lens.refractionAmount.value * density * refractionScale)
-    setFloat("uLiquidDepth", if (lens.depthEffect) 1f else 0f)
-    setFloat("uLiquidDispersion", lens.chromaticAberration.coerceAtLeast(0f))
-    setFloat("uLiquidInnerX", liquidInnerX)
+    setFloat4(
+        "uLiquid1",
+        lens.chromaticAberration.coerceAtLeast(0f),
+        liquidInnerX,
+        0f,
+        0f,
+    )
     setFloat("uIOR", style.refractIOR)
     setFloat("uReflStrength", style.reflectionStrength)
     setFloat("uReflLighten", style.reflectionLighten)

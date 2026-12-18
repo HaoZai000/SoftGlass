@@ -260,40 +260,44 @@ object G2CornerField {
 
     /** 角部局部系的有符号距离场，依赖 `uExt`/`uBezA`/`uBezB`/`uEnds`/`uArc`。 */
     const val SDF_GLSL: String = """
-float g2CornerSd(float2 q, out float2 nrm) {
+float g2CornerSdP(float2 q, float2 ext, float4 bezA, float4 bezB, float4 ends, float4 arc, out float2 nrm) {
     float best = 1e20;
     float2 bq = float2(0.0);
     float2 bn = float2(0.0, -1.0);
     float2 n;
 
-    g2Offer(q, float2(max(q.x, uExt.x), 0.0), float2(0.0, -1.0), best, bq, bn);
-    g2Offer(q, float2(0.0, max(q.y, uExt.y)), float2(-1.0, 0.0), best, bq, bn);
+    g2Offer(q, float2(max(q.x, ext.x), 0.0), float2(0.0, -1.0), best, bq, bn);
+    g2Offer(q, float2(0.0, max(q.y, ext.y)), float2(-1.0, 0.0), best, bq, bn);
 
     float2 hit;
     float2 tan;
-    g2CubicHit(q, float2(uExt.x, 0.0), uBezA.xy, uBezA.zw, uEnds.xy, hit, tan);
+    g2CubicHit(q, float2(ext.x, 0.0), bezA.xy, bezA.zw, ends.xy, hit, tan);
     n = float2(-tan.y, tan.x) / max(length(tan), 1e-6);
     g2Offer(q, hit, n, best, bq, bn);
 
-    g2CubicHit(q, uEnds.zw, uBezB.xy, uBezB.zw, float2(0.0, uExt.y), hit, tan);
+    g2CubicHit(q, ends.zw, bezB.xy, bezB.zw, float2(0.0, ext.y), hit, tan);
     n = float2(-tan.y, tan.x) / max(length(tan), 1e-6);
     g2Offer(q, hit, n, best, bq, bn);
 
-    float2 v = q - uArc.xy;
+    float2 v = q - arc.xy;
     float rr = max(length(v), 1e-6);
-    float2 vs = uEnds.xy - uArc.xy;
-    float2 ve = uEnds.zw - uArc.xy;
+    float2 vs = ends.xy - arc.xy;
+    float2 ve = ends.zw - arc.xy;
     bool inSpan = (vs.x * v.y - vs.y * v.x) <= 0.0 && (v.x * ve.y - v.y * ve.x) <= 0.0;
     if (inSpan) {
-        g2Offer(q, uArc.xy + v / rr * uArc.z, v / rr, best, bq, bn);
-    } else if (length(q - uEnds.xy) <= length(q - uEnds.zw)) {
-        g2Offer(q, uEnds.xy, v / rr, best, bq, bn);
+        g2Offer(q, arc.xy + v / rr * arc.z, v / rr, best, bq, bn);
+    } else if (length(q - ends.xy) <= length(q - ends.zw)) {
+        g2Offer(q, ends.xy, v / rr, best, bq, bn);
     } else {
-        g2Offer(q, uEnds.zw, v / rr, best, bq, bn);
+        g2Offer(q, ends.zw, v / rr, best, bq, bn);
     }
 
     nrm = bn;
     return dot(q - bq, bn) < 0.0 ? -best : best;
+}
+
+float g2CornerSd(float2 q, out float2 nrm) {
+    return g2CornerSdP(q, uExt, uBezA, uBezB, uEnds, uArc, nrm);
 }
 """
 }
