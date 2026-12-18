@@ -6,12 +6,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.addOutline
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.translate
@@ -97,7 +99,7 @@ fun Modifier.continuousSurface(
     return continuousShapeMask(shape, color)
 }
 
-/** G2 连续曲率圆角裁剪遮罩：离屏层 + DstIn 路径填充 */
+/** G2 连续曲率圆角裁剪遮罩：离屏层 + 反相路径 Clear */
 @Composable
 private fun Modifier.continuousShapeMask(
     shape: ContinuousRoundedRectangle,
@@ -110,14 +112,21 @@ private fun Modifier.continuousShapeMask(
             is Outline.Rounded -> Path().apply { addRoundRect(outline.roundRect) }
             is Outline.Rectangle -> null
         }
+        val outside = path?.let {
+            Path().apply {
+                fillType = PathFillType.EvenOdd
+                addRect(Rect(0f, 0f, size.width, size.height))
+                addPath(it)
+            }
+        }
         onDrawWithContent {
-            if (path == null) {
+            if (path == null || outside == null) {
                 if (backgroundColor != null) drawRect(backgroundColor)
                 drawContent()
             } else {
                 if (backgroundColor != null) drawPath(path, backgroundColor)
                 drawContent()
-                drawPath(path, Color.Black, blendMode = BlendMode.DstIn)
+                drawPath(outside, Color.Black, blendMode = BlendMode.Clear)
             }
         }
     }
