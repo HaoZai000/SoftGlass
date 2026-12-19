@@ -28,7 +28,7 @@ repositories {
 }
 
 dependencies {
-    implementation("com.github.HaoZai000.SoftGlass:softglass:0.1.9")
+    implementation("com.github.HaoZai000.SoftGlass:softglass:0.1.10")
 }
 ```
 
@@ -134,6 +134,8 @@ fun Modifier.drawBackdrop(
     onDrawBackdrop: (DrawScope.(DrawScope.() -> Unit) -> Unit)? = null,
     melt: Boolean = false,                           // 默认关闭；需要融球的组件显式传 true
     bud: GlassBudState? = null,                      // 水滴链（见第 10 节）
+    pressLight: GlassPressLightState? = LocalGlassPressLight.current, // 按压高光（见第 11 节）
+    meltBinding: GlassMeltBinding? = null,            // 与 glassShadow 共用的融球句柄
 ): Modifier
 ```
 
@@ -149,6 +151,8 @@ fun Modifier.drawBackdrop(
 | `onDrawBackdrop` | 接管采样层的绘制：`{ drawSource -> …drawSource()… }`，可先做偏移 |
 | `melt` | 是否参与融球（默认 false 关闭；需要融球的组件显式传 true） |
 | `bud` | 水滴链状态，最多 4 颗圆水滴从面板末端冒出 |
+| `pressLight` | 按压高光状态，默认取 `LocalGlassPressLight.current` |
+| `meltBinding` | 与同一控件的 `glassShadow` 共用；传入后由调用方负责挂载生命周期 |
 
 ### 3. 效果链
 
@@ -182,6 +186,28 @@ drawBackdrop(backdrop, shape, effects, shadow = { null })          // 关掉
 ```
 
 `Shadow(radius, offset, color, alpha, blendMode)`；`offset` 默认 `(0, radius / 6)`。
+
+需要融球 / 水滴感知的投影用公共入口 `glassShadow`（内部走 `glassMeltShadow`）：阴影轮廓默认与玻璃共用 G2 形状，支持 `spread`、`inset`、`offset`、`scaleX` / `scaleY` 以及水滴 `bud`；在融球组里会用同一并集场 `DstIn` 扣掉真实材质，邻居投影不会盖住桥面。`additionalShadow` 可在同一层里补画水滴等附加影子，避免重复 `saveLayer` 和被固定 padding 裁切。
+
+```kotlin
+import com.haooz.softglass.backdrop.shadow.glassShadow
+
+IconButton(
+    modifier = Modifier
+        .glassShadow(
+            binding = meltBinding,          // 与 drawBackdrop(melt = true, meltBinding = meltBinding) 共用
+            glassShape = { ContinuousCapsule() },
+            radius = 24.dp,
+            color = Color.Black.copy(alpha = 0.1f),
+            offset = DpOffset.Zero,
+            spread = 2.dp,
+            padding = 36.dp,
+        )
+        .drawBackdrop(backdrop, { ContinuousCapsule() }, effects, melt = true, meltBinding = meltBinding)
+)
+```
+
+更底层的 `glassMeltShadow(binding, glassShape, padding, bud, drawShadow)` 允许自己提供 `drawShadow` 绘制体。
 
 ### 5. 形状
 
@@ -365,6 +391,10 @@ Icon(..., Modifier.glassBudRide(bud, index = 0))
 主体让位 `ω=9, ζ=0.6`，水滴出 `ω=10.8, ζ=0.75` / 回 `ω=31.46, ζ=1`，依次延迟 `0.117s` 起步、间隔 `0.05s`；
 每颗水滴的软度按冒出进度 `smooth(0,0.15,d)·(1-smooth(0.8,1,d))` 衰减，停稳后与主体分开成独立圆球（与参考实现一致）。
 
+### 11. 按压高光
+
+按压光斑状态由 `GlassPressLightState` 表示（`update(active, x, y, radius, intensity, ...)` / `clear()`），由上层组件通过 `ProvideGlassPressLight` 注入 `LocalGlassPressLight`，或直接把同一实例传给 `drawBackdrop(pressLight = ...)`。实时玻璃 shader 会同时读取自身与融球邻居的光斑，按归属权重混合后做一次 Overlay，高光因此能连续铺过颈部，而不是只在单个控件里硬切。没有实时 shader 的材质档由组件侧继续画独立的 Overlay 高光层。
+
 ## 六、参数
 
 `SoftGlassStyle` 是光学参数的唯一来源（模糊的 dp 口径、降级开关在 `GlassTuning`，圆角与尺寸由布局侧给）：
@@ -377,10 +407,10 @@ Icon(..., Modifier.glassBudRide(bud, index = 0))
 | 颜色 | `glassColor`、`glassColorMix`、`colorPow`、`usePowGate`、`alpha`、`unshade`、`bodyDensity`、`saturation`、`brightness`、`innerColorWhite`、`innerColorMix`、`innerBottom` |
 | 背景处理 | `darker`、`darkerColor`、`darkerRange`、`burn`、`bgColorSaturation`、`bgColorBrightness`、`luminanceValues`、`luminanceAmount`、`luminanceCurveMode` |
 | 采样 | `backdropGain`、`smallBlurRadius`（决定选哪级）、`bigBlurRadius`（未接线，见下） |
-| 按压反馈 | `pressLightCenterFall`、`pressLightCenterStrength`、`pressLightCenterPeak`、`pressRingStrength`（均未接线，见下） |
+| 按压反馈 | `pressLightCenterFall`、`pressLightCenterStrength`、`pressLightCenterPeak`、`pressRingStrength`（保留位，均未接线；按压高光走 `GlassPressLightState`，接入实时 shader） |
 | 策略 | `fill`、`tone`、`hit`、`debugView` |
 
-> 有一批字段是**保留位**：`slopeMode`、`luminanceCurveMode`、`bigBlurRadius`、`pressLightCenter*`、`pressRingStrength`。它们跟着档位一起存、golden 测试盯着默认值，但当前两套 shader 都不读——改它们不会改画面。大模糊底色固定取金字塔最末一级（与 `bigBlurRadius` 无关），按压高光在 NexioUI 那边画，不在本库。
+> 有一批字段是**保留位**：`slopeMode`、`luminanceCurveMode`、`bigBlurRadius`、`pressLightCenter*`、`pressRingStrength`。它们跟着档位一起存、golden 测试盯着默认值，但当前两套 shader 都不读——改它们不会改画面。大模糊底色固定取金字塔最末一级（与 `bigBlurRadius` 无关）。按压高光由 `GlassPressLightState` 驱动（经 `LocalGlassPressLight` / `drawBackdrop(pressLight = ...)` 注入），在实时 shader 的并集场里绘制；无材质档仍可在组件侧用独立的 Overlay 高光层。
 
 `LiquidLens(refractionHeight = 10.dp, refractionAmount = 42.dp, depthEffect = true, chromaticAberration = 0f)` 只在 `style.liquidRefraction = true`（且 `refractionScale > 0`）时生效；带高会被封顶在 `inner` 边界内。
 
