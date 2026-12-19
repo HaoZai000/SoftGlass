@@ -1,6 +1,9 @@
 package com.haooz.softglass.glass
 
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.Color
 
 /**
@@ -81,6 +84,12 @@ data class GlassPressLightSnapshot(
  * 高光就能像颜色一样连续铺过颈部，而不是只画在被按的那一颗上。
  */
 class GlassPressLightState {
+    /**
+     * 按压光斑版本。绘制节点在效果观察 / draw 期读取它，只有自己与真正的融球邻居会随光斑失效，
+     * 不再借用几何时钟触发全页效果链重算。
+     */
+    internal var version by mutableIntStateOf(0)
+        private set
     internal var active = false
     internal var x = 0f
         private set
@@ -138,7 +147,7 @@ class GlassPressLightState {
         this.heightRatio = heightRatio
         this.noise = noise
         snapshotDirty = true
-        com.haooz.softglass.melt.GlassMeltClock.bumpGeometry()
+        version++
     }
     fun clear() = update(false, 0f, 0f, 500f, 0f)
 }

@@ -2,6 +2,7 @@ package com.haooz.softglass.glass
 
 import com.haooz.softglass.GlassEnvironment
 import com.haooz.softglass.internal.LiveShaderBuildScope
+import com.haooz.softglass.internal.LiveShaderVariant
 import com.haooz.softglass.platform.GlassRuntimeShader
 import com.haooz.softglass.shape.G2FieldCache
 import kotlin.math.PI
@@ -185,8 +186,20 @@ fun GlassRuntimeShader.applySoftGlass(
 
     // 融球：不在融球组且没有水滴时 frame 为 null，uniform 全部归零，shader 走原路径。
     // 融球开启时 uMeltBleed = 采样层外扩量，允许桥面 / 水滴采到面板外那一圈真实内容。
-    val meltFrame = LiveShaderBuildScope.meltFrame
-    applyMeltUniforms(meltFrame, bleedPx = if (meltFrame != null) pad else 0f, selfAppearance = appearance)
+    val shaderVariant = LiveShaderBuildScope.shaderVariant
+    when (shaderVariant) {
+        LiveShaderVariant.PLAIN -> applyPlainGlassUniforms()
+        LiveShaderVariant.SELF_LIGHT -> applySelfLightUniforms(LiveShaderBuildScope.meltFrame?.selfLight)
+        else -> {
+            val meltFrame = LiveShaderBuildScope.meltFrame
+            applyMeltUniforms(
+                meltFrame,
+                bleedPx = if (meltFrame != null) pad else 0f,
+                selfAppearance = appearance,
+                neighborCapacity = shaderVariant.neighborSlots,
+            )
+        }
+    }
 }
 
 /**

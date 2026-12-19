@@ -1,7 +1,7 @@
 package com.haooz.softglass.glass
 
-/** 实时录制路径的 shader：采样控件脚下的真实内容。 */
-val SOFT_GLASS_LIVE_SHADER = GLASS_SDF + GLASS_MELT + GLASS_LIQUID + """
+/** 实时玻璃共用段：采样、SDF、折射、光线与液态位移；不含融球邻居代码。 */
+private val SOFT_GLASS_LIVE_CORE = """
 uniform shader content;
 
 uniform float4 uCfg0;
@@ -143,8 +143,270 @@ float3 sampleLiquidContent(float2 baseCoord, float2 p, float2 halfSize, float2 n
     c.r += s6.r / 7.0; c.b += s6.b / 3.0;
     return c;
 }
-""" + GLASS_COLOR_LOOK + """
+"""
 
+/** 自身材质参数打包成调色结构体。 */
+private val SOFT_GLASS_LIVE_SELF_LOOK = """
+GlassLook glassSelfLook() {
+    GlassLook look;
+    look.glassColor = uGlassColor.rgb;
+    look.glassColorMix = uGlassColor.a;
+    look.unshade = uCfg6.z;
+    look.saturation = uCfg4.w;
+    look.brightness = uCfg5.x;
+    look.colorPow = uCfg2.x;
+    look.innerWhite = uCfg5.w;
+    look.innerMix = uCfg6.x;
+    look.bodyDensity = uBodyDensity;
+    look.darker = uCfg4.y;
+    look.darkerColor = uDarkerColor;
+    look.alpha = uCfg2.y;
+    look.luminanceAmount = uCfg4.z;
+    look.innerBottom = uCfg2.z;
+    look.lightIntensity = uCfg3.z;
+    look.lightOpposite = uCfg3.w;
+    look.burn = uCfg6.y;
+    look.bgSat = uCfg5.y;
+    look.bgBri = uCfg5.z;
+    look.luminance = uLuminance;
+    look.edgeHighlight = uCfg2.w;
+    return look;
+}
+"""
+
+/** 无邻居、无水滴、无按压光斑时使用的轻量实时 shader，避免为未触发的融球功能付逐像素成本。 */
+val SOFT_GLASS_LIVE_PLAIN_SHADER = GLASS_SDF + GLASS_LIQUID + """
+uniform float uMeltBleed;
+""" + SOFT_GLASS_LIVE_CORE + GLASS_COLOR_LOOK + SOFT_GLASS_LIVE_SELF_LOOK + """
+half4 main(float2 fragCoord) {
+    float2 shapeSize = max(uShapeRect.zw - uShapeRect.xy, float2(1.0));
+    float2 halfSize = shapeSize * 0.5;
+    float2 p = fragCoord - (uShapeRect.xy + uShapeRect.zw) * 0.5;
+    float2 nrm;
+    float sd = glassSd(p, halfSize, uCfg0.x + 2.0, nrm);
+    if (sd > 0.0) { return half4(0.0); }
+
+    float x = clamp(-sd / max(uCfg0.x, 1e-3), 0.0, 1.0);
+    float2 cd = circleAt(x);
+    float circle = cd.x;
+    float a = max(1.0 - circle, 1e-6);
+    float w = (x >= 0.85)
+        ? 1.0
+        : (uCfg0.y == 4.0 ? 1.0 - (a * a) * (a * a) : 1.0 - pow(a, uCfg0.y));
+    float nmlZ = (x >= 0.85) ? 1.0 : circle;
+
+    bool inner = (1.0 - w) <= 0.000001;
+    float g = inner ? 0.0 : uCfg0.y * ((1.0 - w) / a) * cd.y;
+    g = min(g, 64.0);
+    float finalAlpha = inner ? 1.0 : smoothstep(0.0, uCfg4.x, nmlZ);
+
+    float2 nxy = inner ? float2(0.0) : nrm * g;
+    float3 normal = inner ? float3(0.0, 0.0, 1.0) : normalize(float3(nxy.x, nxy.y, 1.0));
+
+    float4 centerSample = sampleContentRGBA(fragCoord);
+    float coverage = smoothstep(0.0, 0.25, centerSample.a);
+
+    float3 refractionCol;
+    if (inner) {
+        refractionCol = sampleColorRGBA(fragCoord, fragCoord).rgb;
+    } else if (uLiquid0.x > 0.5) {
+        refractionCol = sampleLiquidContent(fragCoord, p, halfSize, nrm, sd);
+    } else {
+        float3 refractDir = miRefract(float3(0.0, 0.0, -1.0), normal, 1.0 / uCfg1.y);
+        float refractThickness = mix((uCfg0.w - uCfg0.x) * 2.0, uCfg0.w * 2.0, w);
+        refractThickness *= step(0.5, uCfg0.w);
+        refractionCol = sampleContent(fragCoord + refractDir.xy * refractThickness, fragCoord);
+    }
+
+    float3 materialRgb;
+    float edgeGate = liquidEdgeGate(x);
+    if (inner) {
+        materialRgb = refractionCol;
+    } else {
+        float2 refractXY = 2.0 * normal.z * normal.xy;
+        float3 reflectionCol = sampleContent(fragCoord + refractXY * (uCfg1.x * (1.0 - w)), fragCoord);
+        materialRgb = mix(refractionCol, reflectionCol, (1.0 - nmlZ) * uCfg1.z * edgeGate);
+        materialRgb = addLight(materialRgb, reflectionCol, (1.0 - w) * uCfg1.w * edgeGate);
+    }
+
+    float3 bigCol = contentBig(fragCoord, sampleColorRGBA(fragCoord, fragCoord).rgb);
+    GlassLook look = glassSelfLook();
+    float4 glassMaterial = processGlassColorLook(materialRgb, bigCol, look);
+
+    float tEdge = smoothstep(0.0, 1.0, (fragCoord.y - uShapeRect.y) / max(shapeSize.y, 1.0));
+    glassMaterial.rgb += tEdge * tEdge * look.innerBottom;
+    if (!inner && look.edgeHighlight > 0.001) {
+        float4 lit = processLightingLook(glassMaterial, normal, x, uCfg3.x, look.lightIntensity, look.lightOpposite);
+        glassMaterial = mix(glassMaterial, lit, edgeGate * look.edgeHighlight);
+    }
+    if (uCfg6.w > 0.5) {
+        glassMaterial = pow(glassMaterial, float4(look.colorPow));
+    }
+    glassMaterial.rgb = mix(clamp(glassMaterial.rgb, float3(0.0), float3(1.0)), look.glassColor, look.unshade);
+    float baseAlpha = clamp(look.alpha, 0.0, 1.0) * finalAlpha * coverage;
+    glassMaterial.a *= baseAlpha;
+    return half4(glassMaterial.rgb * glassMaterial.a, glassMaterial.a);
+}
+"""
+
+/**
+ * 只有自身按压高光的实时 shader：保留完整路径相同的光斑公式，
+ * 但不包含融球 SDF、邻居 uniform、外观数组或水滴代码。
+ */
+val SOFT_GLASS_LIVE_SELF_LIGHT_SHADER = GLASS_SDF + GLASS_LIQUID + """
+uniform float uMeltBleed;
+uniform float4 uSelfLightA;
+uniform float4 uSelfLightB;
+""" + SOFT_GLASS_LIVE_CORE + GLASS_COLOR_LOOK + SOFT_GLASS_LIVE_SELF_LOOK + """
+float glassSpotLuma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }
+
+float glassSpotNoise(float2 p) {
+    return fract(sin(dot(p, float2(127.1, 311.7))) * 43758.5453);
+}
+
+float glassSpotSoftLight(float a, float b) {
+    float l = b - (1.0 - 2.0 * a) * b * (1.0 - b);
+    float h = b + (2.0 * a - 1.0) * (sqrt(b) - b);
+    return mix(l, h, step(0.5, a));
+}
+
+float glassOverlayChannel(float base, float src) {
+    return base <= 0.5
+        ? 2.0 * base * src
+        : 1.0 - 2.0 * (1.0 - base) * (1.0 - src);
+}
+
+float3 glassOverlayColor(float3 base, float3 src, float a) {
+    float3 over = float3(
+        glassOverlayChannel(base.r, src.r),
+        glassOverlayChannel(base.g, src.g),
+        glassOverlayChannel(base.b, src.b)
+    );
+    return mix(base, over, clamp(a, 0.0, 1.0));
+}
+
+float3 glassSpotLightRaw(float2 p, float2 pos, float4 la, float4 lb) {
+    float radius = la.z;
+    float intensity = la.w;
+    if (intensity <= 0.0001 || radius <= 0.0001) { return float3(0.0); }
+    float2 delta = p - pos;
+    float lightH = radius * max(lb.z, 1e-3);
+    float3 L = float3(delta, lightH);
+    float dist = length(L);
+    L = L / max(dist, 1e-5);
+    float diff = max(L.z, 0.0);
+    float3 lighting = (lb.x + lb.y * diff) * float3(1.0);
+    const float spotIntensity = 1.5;
+    float att = 1.0 - smoothstep(0.0, 1.0, dist / radius);
+    return lighting * att * spotIntensity * intensity;
+}
+
+float3 glassApplySelfLight(float3 color, float2 p) {
+    float3 lighting = glassSpotLightRaw(p, uSelfLightA.xy, uSelfLightA, uSelfLightB);
+    float alpha = glassSpotLuma(lighting);
+    if (alpha <= 0.0001) { return color; }
+    float2 noiseCoord = p * alpha;
+    float noiseWeight = alpha;
+    float noiseStrengthWeighted = uSelfLightB.w * alpha;
+    float noiseStrength = noiseWeight > 0.0001 ? noiseStrengthWeighted / noiseWeight : 0.0;
+    float noiseOn = step(0.001, noiseStrength);
+    float2 uv = (noiseWeight > 0.0001 ? noiseCoord / noiseWeight : p) * 9.259e-4;
+    float n = clamp((glassSpotNoise(uv) - 0.5) * noiseStrength + 0.5, 0.0, 1.0);
+    float mask = max(max(lighting.r, lighting.g), lighting.b);
+    float fadeAlpha = clamp(glassSpotSoftLight(n, mask), 0.0, 1.0);
+    float noiseDelta = clamp(abs(fadeAlpha - mask), 0.0, 1.0);
+    lighting += float3(noiseDelta) * noiseOn;
+    float3 src = lighting / max(alpha, 1e-4);
+    return glassOverlayColor(color, src, clamp(alpha, 0.0, 1.0));
+}
+
+half4 main(float2 fragCoord) {
+    float2 shapeSize = max(uShapeRect.zw - uShapeRect.xy, float2(1.0));
+    float2 halfSize = shapeSize * 0.5;
+    float2 p = fragCoord - (uShapeRect.xy + uShapeRect.zw) * 0.5;
+    float2 nrm;
+    float sd = glassSd(p, halfSize, uCfg0.x + 2.0, nrm);
+    if (sd > 0.0) { return half4(0.0); }
+
+    float x = clamp(-sd / max(uCfg0.x, 1e-3), 0.0, 1.0);
+    float2 cd = circleAt(x);
+    float circle = cd.x;
+    float a = max(1.0 - circle, 1e-6);
+    float w = (x >= 0.85)
+        ? 1.0
+        : (uCfg0.y == 4.0 ? 1.0 - (a * a) * (a * a) : 1.0 - pow(a, uCfg0.y));
+    float nmlZ = (x >= 0.85) ? 1.0 : circle;
+
+    bool inner = (1.0 - w) <= 0.000001;
+    float g = inner ? 0.0 : uCfg0.y * ((1.0 - w) / a) * cd.y;
+    g = min(g, 64.0);
+    float finalAlpha = inner ? 1.0 : smoothstep(0.0, uCfg4.x, nmlZ);
+
+    float2 nxy = inner ? float2(0.0) : nrm * g;
+    float3 normal = inner ? float3(0.0, 0.0, 1.0) : normalize(float3(nxy.x, nxy.y, 1.0));
+
+    float4 centerSample = sampleContentRGBA(fragCoord);
+    float coverage = smoothstep(0.0, 0.25, centerSample.a);
+
+    float3 refractionCol;
+    if (inner) {
+        refractionCol = sampleColorRGBA(fragCoord, fragCoord).rgb;
+    } else if (uLiquid0.x > 0.5) {
+        refractionCol = sampleLiquidContent(fragCoord, p, halfSize, nrm, sd);
+    } else {
+        float3 refractDir = miRefract(float3(0.0, 0.0, -1.0), normal, 1.0 / uCfg1.y);
+        float refractThickness = mix((uCfg0.w - uCfg0.x) * 2.0, uCfg0.w * 2.0, w);
+        refractThickness *= step(0.5, uCfg0.w);
+        refractionCol = sampleContent(fragCoord + refractDir.xy * refractThickness, fragCoord);
+    }
+
+    float3 materialRgb;
+    float edgeGate = liquidEdgeGate(x);
+    if (inner) {
+        materialRgb = refractionCol;
+    } else {
+        float2 refractXY = 2.0 * normal.z * normal.xy;
+        float3 reflectionCol = sampleContent(fragCoord + refractXY * (uCfg1.x * (1.0 - w)), fragCoord);
+        materialRgb = mix(refractionCol, reflectionCol, (1.0 - nmlZ) * uCfg1.z * edgeGate);
+        materialRgb = addLight(materialRgb, reflectionCol, (1.0 - w) * uCfg1.w * edgeGate);
+    }
+
+    float3 bigCol = contentBig(fragCoord, sampleColorRGBA(fragCoord, fragCoord).rgb);
+    GlassLook look = glassSelfLook();
+    float4 glassMaterial = processGlassColorLook(materialRgb, bigCol, look);
+
+    float tEdge = smoothstep(0.0, 1.0, (fragCoord.y - uShapeRect.y) / max(shapeSize.y, 1.0));
+    glassMaterial.rgb += tEdge * tEdge * look.innerBottom;
+    if (!inner && look.edgeHighlight > 0.001) {
+        float4 lit = processLightingLook(glassMaterial, normal, x, uCfg3.x, look.lightIntensity, look.lightOpposite);
+        glassMaterial = mix(glassMaterial, lit, edgeGate * look.edgeHighlight);
+    }
+    if (uCfg6.w > 0.5) {
+        glassMaterial = pow(glassMaterial, float4(look.colorPow));
+    }
+    glassMaterial.rgb = mix(clamp(glassMaterial.rgb, float3(0.0), float3(1.0)), look.glassColor, look.unshade);
+    glassMaterial.rgb = glassApplySelfLight(glassMaterial.rgb, p);
+    float baseAlpha = clamp(look.alpha, 0.0, 1.0) * finalAlpha * coverage;
+    glassMaterial.a *= baseAlpha;
+    return half4(glassMaterial.rgb * glassMaterial.a, glassMaterial.a);
+}
+"""
+
+/**
+ * 生成最多 [maxNeighbors] 个邻居的实时融球程序。
+ * maxNeighbors=1 时只声明一套邻居几何 / 外观 / 光源 uniform，避免低端 GPU 为三个空槽付费。
+ */
+internal fun buildSoftGlassLiveMeltShader(maxNeighbors: Int): String {
+    require(maxNeighbors in 1..4)
+    val comps = arrayOf("x", "y", "z", "w")
+    return buildString {
+        append(GLASS_SDF)
+        append(buildGlassMeltShader(maxNeighbors))
+        append(GLASS_LIQUID)
+        append(SOFT_GLASS_LIVE_CORE)
+        append(GLASS_COLOR_LOOK)
+        append(
+            """
 float glassSpotLuma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }
 
 float glassSpotNoise(float2 p) {
@@ -190,80 +452,82 @@ float3 glassSpotLightRaw(float2 p, float2 pos, float4 la, float4 lb) {
     float att = 1.0 - smoothstep(0.0, 1.0, dist / radius);
     return lighting * att * spotIntensity * intensity;
 }
-
-// 高光使用独立的更宽归属权重。各光源先按权重在线性空间相加，最后只做一次
-// 噪声 / softLight / Overlay；噪声坐标跟光源所属节点走，邻接 shader 会落到同一世界位置。
-float3 glassApplyLights(float3 color, float2 p, float ws, float4 aw) {
-    float3 lighting = float3(0.0);
-    float2 noiseCoord = float2(0.0);
-    float noiseWeight = 0.0;
-    float noiseStrengthWeighted = 0.0;
-    float2 selfScale = max(abs(uSelfXform.xy), float2(1e-3));
-
-    float3 l = glassSpotLightRaw(p, uSelfLightA.xy, uSelfLightA, uSelfLightB) * ws;
-    float c = glassSpotLuma(l);
-    lighting += l;
-    noiseCoord += p * c;
-    noiseWeight += c;
-    noiseStrengthWeighted += uSelfLightB.w * c;
-
-    if (aw.x > 0.0001) {
-        float3 ni = glassSpotLightRaw(p, uLightA0.xy, uLightA0, uLightB0) * aw.x;
-        float nc = glassSpotLuma(ni);
-        float2 ownerCoord = (p * selfScale - uMeltBox0.xy) /
-            max(abs(uMeltXform0.xy), float2(1e-3));
-        lighting += ni;
-        noiseCoord += ownerCoord * nc;
-        noiseWeight += nc;
-        noiseStrengthWeighted += uLightB0.w * nc;
-    }
-    if (aw.y > 0.0001) {
-        float3 ni = glassSpotLightRaw(p, uLightA1.xy, uLightA1, uLightB1) * aw.y;
-        float nc = glassSpotLuma(ni);
-        float2 ownerCoord = (p * selfScale - uMeltBox1.xy) /
-            max(abs(uMeltXform1.xy), float2(1e-3));
-        lighting += ni;
-        noiseCoord += ownerCoord * nc;
-        noiseWeight += nc;
-        noiseStrengthWeighted += uLightB1.w * nc;
-    }
-    if (aw.z > 0.0001) {
-        float3 ni = glassSpotLightRaw(p, uLightA2.xy, uLightA2, uLightB2) * aw.z;
-        float nc = glassSpotLuma(ni);
-        float2 ownerCoord = (p * selfScale - uMeltBox2.xy) /
-            max(abs(uMeltXform2.xy), float2(1e-3));
-        lighting += ni;
-        noiseCoord += ownerCoord * nc;
-        noiseWeight += nc;
-        noiseStrengthWeighted += uLightB2.w * nc;
-    }
-    if (aw.w > 0.0001) {
-        float3 ni = glassSpotLightRaw(p, uLightA3.xy, uLightA3, uLightB3) * aw.w;
-        float nc = glassSpotLuma(ni);
-        float2 ownerCoord = (p * selfScale - uMeltBox3.xy) /
-            max(abs(uMeltXform3.xy), float2(1e-3));
-        lighting += ni;
-        noiseCoord += ownerCoord * nc;
-        noiseWeight += nc;
-        noiseStrengthWeighted += uLightB3.w * nc;
-    }
-
-    float alpha = glassSpotLuma(lighting);
-    if (alpha <= 0.0001) { return color; }
-    float noiseStrength = noiseWeight > 0.0001 ? noiseStrengthWeighted / noiseWeight : 0.0;
-    float noiseOn = step(0.001, noiseStrength);
-    float2 uv = (noiseWeight > 0.0001 ? noiseCoord / noiseWeight : p) * 9.259e-4;
-    float n = clamp((glassSpotNoise(uv) - 0.5) * noiseStrength + 0.5, 0.0, 1.0);
-    float mask = max(max(lighting.r, lighting.g), lighting.b);
-    float fadeAlpha = clamp(glassSpotSoftLight(n, mask), 0.0, 1.0);
-    float noiseDelta = clamp(abs(fadeAlpha - mask), 0.0, 1.0);
-    lighting += float3(noiseDelta) * noiseOn;
-    // 原 SpotlightShader 以预乘色输出 (lighting, alpha)，Overlay 混合前等价于
-    // 非预乘颜色 = lighting / alpha；直接拿 lighting 当源色会把亮色按钮压暗。
-    float3 src = lighting / max(alpha, 1e-4);
-    return glassOverlayColor(color, src, clamp(alpha, 0.0, 1.0));
-}
-
+"""
+        )
+        appendLine("float3 glassApplyLights(float3 color, float2 p, float ws, float4 aw) {")
+        val clearLight = (0 until maxNeighbors).joinToString(" && ") { "aw.${comps[it]} <= 0.0001" }
+        appendLine("    if (uSelfLightA.w <= 0.0001 && $clearLight) return color;")
+        appendLine("    float3 lighting = float3(0.0);")
+        appendLine("    float2 noiseCoord = float2(0.0);")
+        appendLine("    float noiseWeight = 0.0;")
+        appendLine("    float noiseStrengthWeighted = 0.0;")
+        appendLine("    float2 selfScale = max(abs(uSelfXform.xy), float2(1e-3));")
+        appendLine("    float3 l = glassSpotLightRaw(p, uSelfLightA.xy, uSelfLightA, uSelfLightB) * ws;")
+        appendLine("    float c = glassSpotLuma(l);")
+        appendLine("    lighting += l;")
+        appendLine("    noiseCoord += p * c;")
+        appendLine("    noiseWeight += c;")
+        appendLine("    noiseStrengthWeighted += uSelfLightB.w * c;")
+        for (i in 0 until maxNeighbors) {
+            val comp = comps[i]
+            appendLine("    if (aw.$comp > 0.0001) {")
+            appendLine("        float3 ni = glassSpotLightRaw(p, uLightA$i.xy, uLightA$i, uLightB$i) * aw.$comp;")
+            appendLine("        float nc = glassSpotLuma(ni);")
+            appendLine("        float2 ownerCoord = (p * selfScale - uMeltBox$i.xy) /")
+            appendLine("            max(abs(uMeltXform$i.xy), float2(1e-3));")
+            appendLine("        lighting += ni;")
+            appendLine("        noiseCoord += ownerCoord * nc;")
+            appendLine("        noiseWeight += nc;")
+            appendLine("        noiseStrengthWeighted += uLightB$i.w * nc;")
+            appendLine("    }")
+        }
+        appendLine("    float alpha = glassSpotLuma(lighting);")
+        appendLine("    if (alpha <= 0.0001) { return color; }")
+        appendLine("    float noiseStrength = noiseWeight > 0.0001 ? noiseStrengthWeighted / noiseWeight : 0.0;")
+        appendLine("    float noiseOn = step(0.001, noiseStrength);")
+        appendLine("    float2 uv = (noiseWeight > 0.0001 ? noiseCoord / noiseWeight : p) * 9.259e-4;")
+        appendLine("    float n = clamp((glassSpotNoise(uv) - 0.5) * noiseStrength + 0.5, 0.0, 1.0);")
+        appendLine("    float mask = max(max(lighting.r, lighting.g), lighting.b);")
+        appendLine("    float fadeAlpha = clamp(glassSpotSoftLight(n, mask), 0.0, 1.0);")
+        appendLine("    float noiseDelta = clamp(abs(fadeAlpha - mask), 0.0, 1.0);")
+        appendLine("    lighting += float3(noiseDelta) * noiseOn;")
+        appendLine("    float3 src = lighting / max(alpha, 1e-4);")
+        appendLine("    return glassOverlayColor(color, src, clamp(alpha, 0.0, 1.0));")
+        appendLine("}")
+        append(SOFT_GLASS_LIVE_SELF_LOOK)
+        appendLine("GlassLook glassMeltedLook(float4 aw) {")
+        val wsExpr = (0 until maxNeighbors).joinToString(" ") { "- aw.${comps[it]}" }
+        appendLine("    float ws = max(1.0 $wsExpr, 0.0);")
+        appendLine("    GlassLook look;")
+        fun emit(name: String, self: String, neighbor: (Int, String) -> String) {
+            val terms = (0 until maxNeighbors).joinToString("") { " + ${neighbor(it, comps[it])}" }
+            appendLine("    look.$name = $self * ws$terms;")
+        }
+        emit("glassColor", "uGlassColor.rgb") { i, _ -> "uAppA$i.rgb * aw.${comps[i]}" }
+        emit("glassColorMix", "uGlassColor.a") { i, _ -> "uAppA$i.a * aw.${comps[i]}" }
+        emit("unshade", "uCfg6.z") { i, _ -> "uAppB$i.x * aw.${comps[i]}" }
+        emit("saturation", "uCfg4.w") { i, _ -> "uAppB$i.y * aw.${comps[i]}" }
+        emit("brightness", "uCfg5.x") { i, _ -> "uAppB$i.z * aw.${comps[i]}" }
+        emit("colorPow", "uCfg2.x") { i, _ -> "uAppB$i.w * aw.${comps[i]}" }
+        emit("innerWhite", "uCfg5.w") { i, _ -> "uAppC$i.x * aw.${comps[i]}" }
+        emit("innerMix", "uCfg6.x") { i, _ -> "uAppC$i.y * aw.${comps[i]}" }
+        emit("bodyDensity", "uBodyDensity") { i, _ -> "uAppC$i.z * aw.${comps[i]}" }
+        emit("darker", "uCfg4.y") { i, _ -> "uAppC$i.w * aw.${comps[i]}" }
+        emit("darkerColor", "uDarkerColor") { i, _ -> "uAppD$i.rgb * aw.${comps[i]}" }
+        emit("alpha", "uCfg2.y") { i, _ -> "uAppD$i.a * aw.${comps[i]}" }
+        emit("luminanceAmount", "uCfg4.z") { i, _ -> "uAppE$i.x * aw.${comps[i]}" }
+        emit("innerBottom", "uCfg2.z") { i, _ -> "uAppE$i.y * aw.${comps[i]}" }
+        emit("lightIntensity", "uCfg3.z") { i, _ -> "uAppE$i.z * aw.${comps[i]}" }
+        emit("lightOpposite", "uCfg3.w") { i, _ -> "uAppE$i.w * aw.${comps[i]}" }
+        emit("luminance", "uLuminance") { i, _ -> "uAppL$i * aw.${comps[i]}" }
+        emit("burn", "uCfg6.y") { i, _ -> "uAppG$i.x * aw.${comps[i]}" }
+        emit("edgeHighlight", "uCfg2.w") { i, _ -> "uAppG$i.y * aw.${comps[i]}" }
+        emit("bgSat", "uCfg5.y") { i, _ -> "uAppG$i.z * aw.${comps[i]}" }
+        emit("bgBri", "uCfg5.z") { i, _ -> "uAppG$i.w * aw.${comps[i]}" }
+        appendLine("    return look;")
+        appendLine("}")
+        append(
+            """
 half4 main(float2 fragCoord) {
     float2 shapeSize = max(uShapeRect.zw - uShapeRect.xy, float2(1.0));
     float2 halfSize = shapeSize * 0.5;
@@ -333,30 +597,9 @@ half4 main(float2 fragCoord) {
 
     float3 bigCol = contentBig(fragCoord, sampleColorRGBA(fragCoord, fragCoord).rgb);
 
-    // 按并集场归属权重把自身与邻居的外观参数逐像素混合；颈部不再各自独立着色。
-    float ws = max(1.0 - aw.x - aw.y - aw.z - aw.w, 0.0);
-    GlassLook look;
-    look.glassColor = uGlassColor.rgb * ws + uAppA0.rgb * aw.x + uAppA1.rgb * aw.y + uAppA2.rgb * aw.z + uAppA3.rgb * aw.w;
-    look.glassColorMix = uGlassColor.a * ws + uAppA0.a * aw.x + uAppA1.a * aw.y + uAppA2.a * aw.z + uAppA3.a * aw.w;
-    look.unshade = uCfg6.z * ws + uAppB0.x * aw.x + uAppB1.x * aw.y + uAppB2.x * aw.z + uAppB3.x * aw.w;
-    look.saturation = uCfg4.w * ws + uAppB0.y * aw.x + uAppB1.y * aw.y + uAppB2.y * aw.z + uAppB3.y * aw.w;
-    look.brightness = uCfg5.x * ws + uAppB0.z * aw.x + uAppB1.z * aw.y + uAppB2.z * aw.z + uAppB3.z * aw.w;
-    look.colorPow = uCfg2.x * ws + uAppB0.w * aw.x + uAppB1.w * aw.y + uAppB2.w * aw.z + uAppB3.w * aw.w;
-    look.innerWhite = uCfg5.w * ws + uAppC0.x * aw.x + uAppC1.x * aw.y + uAppC2.x * aw.z + uAppC3.x * aw.w;
-    look.innerMix = uCfg6.x * ws + uAppC0.y * aw.x + uAppC1.y * aw.y + uAppC2.y * aw.z + uAppC3.y * aw.w;
-    look.bodyDensity = uBodyDensity * ws + uAppC0.z * aw.x + uAppC1.z * aw.y + uAppC2.z * aw.z + uAppC3.z * aw.w;
-    look.darker = uCfg4.y * ws + uAppC0.w * aw.x + uAppC1.w * aw.y + uAppC2.w * aw.z + uAppC3.w * aw.w;
-    look.darkerColor = uDarkerColor * ws + uAppD0.rgb * aw.x + uAppD1.rgb * aw.y + uAppD2.rgb * aw.z + uAppD3.rgb * aw.w;
-    look.alpha = uCfg2.y * ws + uAppD0.a * aw.x + uAppD1.a * aw.y + uAppD2.a * aw.z + uAppD3.a * aw.w;
-    look.luminanceAmount = uCfg4.z * ws + uAppE0.x * aw.x + uAppE1.x * aw.y + uAppE2.x * aw.z + uAppE3.x * aw.w;
-    look.innerBottom = uCfg2.z * ws + uAppE0.y * aw.x + uAppE1.y * aw.y + uAppE2.y * aw.z + uAppE3.y * aw.w;
-    look.lightIntensity = uCfg3.z * ws + uAppE0.z * aw.x + uAppE1.z * aw.y + uAppE2.z * aw.z + uAppE3.z * aw.w;
-    look.lightOpposite = uCfg3.w * ws + uAppE0.w * aw.x + uAppE1.w * aw.y + uAppE2.w * aw.z + uAppE3.w * aw.w;
-    look.luminance = uLuminance * ws + uAppL0 * aw.x + uAppL1 * aw.y + uAppL2 * aw.z + uAppL3 * aw.w;
-    look.burn = uCfg6.y * ws + uAppG0.x * aw.x + uAppG1.x * aw.y + uAppG2.x * aw.z + uAppG3.x * aw.w;
-    look.edgeHighlight = uCfg2.w * ws + uAppG0.y * aw.x + uAppG1.y * aw.y + uAppG2.y * aw.z + uAppG3.y * aw.w;
-    look.bgSat = uCfg5.y * ws + uAppG0.z * aw.x + uAppG1.z * aw.y + uAppG2.z * aw.z + uAppG3.z * aw.w;
-    look.bgBri = uCfg5.z * ws + uAppG0.w * aw.x + uAppG1.w * aw.y + uAppG2.w * aw.z + uAppG3.w * aw.w;
+    // 桥面通常只占面板很小一块；权重为 0 的像素直接读自身材质，避免整块面板做四路加权。
+    float awMax = max(max(aw.x, aw.y), max(aw.z, aw.w));
+    GlassLook look = uMeltCount > 0.5 && awMax > 0.001 ? glassMeltedLook(aw) : glassSelfLook();
 
     float4 glassMaterial = processGlassColorLook(materialRgb, bigCol, look);
 
@@ -382,3 +625,19 @@ half4 main(float2 fragCoord) {
     return half4(glassMaterial.rgb * glassMaterial.a, glassMaterial.a);
 }
 """
+        )
+    }
+}
+
+private val SOFT_GLASS_LIVE_MELT_CACHE = arrayOfNulls<String>(4)
+
+/** 按实际邻居数按需生成；缓存键与 uniform 槽数严格对应。 */
+internal fun softGlassLiveMeltShader(maxNeighbors: Int): String {
+    require(maxNeighbors in 1..4)
+    val index = maxNeighbors - 1
+    return SOFT_GLASS_LIVE_MELT_CACHE[index]
+        ?: buildSoftGlassLiveMeltShader(maxNeighbors).also { SOFT_GLASS_LIVE_MELT_CACHE[index] = it }
+}
+
+/** 融球 / 水滴 / 邻居高光的完整四邻居程序，供直接引用与兼容测试使用。 */
+val SOFT_GLASS_LIVE_SHADER: String by lazy { softGlassLiveMeltShader(4) }

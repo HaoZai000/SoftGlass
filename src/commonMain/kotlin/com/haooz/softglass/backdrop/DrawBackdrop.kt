@@ -48,7 +48,6 @@ import com.haooz.softglass.internal.ShapeProvider
 import com.haooz.softglass.internal.recordLayer
 import com.haooz.softglass.melt.GlassBudState
 import com.haooz.softglass.melt.GlassMeltBinding
-import com.haooz.softglass.melt.GlassMeltClock
 import com.haooz.softglass.melt.GlassTransformTracker
 import com.haooz.softglass.melt.GlassMeltRegistry
 import com.haooz.softglass.melt.LocalGlassMeltRegistry
@@ -96,7 +95,9 @@ fun Modifier.drawBackdrop(
         val tracker = remember { GlassTransformTracker() }
         graphicsLayer {
             layerBlock()
-            if (tracker.update(this)) GlassMeltClock.bumpGeometry()
+            if (binding != null && tracker.update(this)) {
+                binding.notifyGeometryChanged(tracker.positionChanged)
+            }
         }
     } else this
     // 投影与玻璃共用一份形状，轮廓才能严丝合缝。
@@ -225,7 +226,8 @@ private class DrawBackdropNode(
     /** 是否挂在树上（Modifier.Node 的生命周期回调配对用）。 */
     var linked: Boolean = false
         private set
-    private var geometryListening = false
+    private var geometryBinding: GlassMeltBinding? = null
+    private var geometryRegistry: GlassMeltRegistry? = null
 
     /** 融球节点各自的 shader 实例令牌：同尺寸节点的邻居 / 水滴 uniform 不会互相覆盖。 */
     private val meltToken: Long = nextGlassMeltToken()
@@ -359,18 +361,19 @@ private class DrawBackdropNode(
         invalidateDraw()
     }
 
-    /** 只有参与融球或带按压光斑的节点才需要在全局几何变化时重画 / 重算效果链。 */
+    /** 只有本组融球开启的节点才订阅组内图层变换；光斑走自己的版本，不触发几何重算。 */
     fun updateGeometryListener() {
         val melt = meltBinding?.registry?.config
         val meltActive = melt != null && melt.enabled && melt.reach.value > 0f && melt.maxNeighbors > 0
-        val need = linked && (meltActive || pressLight != null)
-        if (need && !geometryListening) {
-            GlassMeltClock.addGeometryListener(geometryListener)
-            geometryListening = true
-        } else if (!need && geometryListening) {
-            GlassMeltClock.removeGeometryListener(geometryListener)
-            geometryListening = false
-        }
+        val targetBinding = if (linked && meltActive) meltBinding else null
+        val targetRegistry = targetBinding?.registry
+        if (targetBinding === geometryBinding && targetRegistry === geometryRegistry) return
+        geometryBinding?.removeGeometryListener(geometryListener)
+        geometryRegistry?.removeGeometryListener(geometryListener)
+        geometryBinding = targetBinding
+        geometryRegistry = targetRegistry
+        targetBinding?.addGeometryListener(geometryListener)
+        targetRegistry?.addGeometryListener(geometryListener)
     }
     override fun onObservedReadsChanged() {
         invalidateDrawCache()
@@ -395,7 +398,7 @@ private class DrawBackdropNode(
         lastMeltRadius = shapeRadius
         if (shapeRadius > 0f) meltBinding?.entry?.updateRadius(shapeRadius)
         val frame = buildMeltFrame(size, density)
-        val meltPad = if (frame != null) meltPaddingPx(effectScope, density) else 0f
+        val meltPad = meltPaddingPx(frame, density)
         var appliedRadius = Float.NaN
         var appliedAppearance: GlassMeltAppearance? = null
         LiveShaderBuildScope.withMelt(frame, meltToken) {
@@ -415,7 +418,7 @@ private class DrawBackdropNode(
         padding = effectScope.padding
     }
 
-    /** 当前帧融球参数；没有邻居也没有水滴时返回 null（走原 shader 路径，零额外开销）。 */
+    /** 当前帧融球参数；没有邻居、水滴、光斑时返回 null，只有光斑时由调用方选择轻量高光程序。 */
     private fun buildMeltFrame(size: Size, density: Float): GlassMeltUniforms? {
         val binding = meltBinding
         val bud = bud
@@ -424,6 +427,8 @@ private class DrawBackdropNode(
         var neighbors: List<com.haooz.softglass.melt.GlassMeltNeighbor> = emptyList()
         var sx = 1f
         var sy = 1f
+        // 自己是光源时光斑逐帧变化只失效这个节点；有邻居时 neighbors() 再订阅那些光源。
+        ownLight?.version
         if (binding != null && size.width > 0f && size.height > 0f) {
             // currentRect() 实时读 boundsInRoot：自带按压缩放 / 拖拽位移，rAF 级准确
             val rect = binding.entry.currentRect()
@@ -446,14 +451,14 @@ private class DrawBackdropNode(
             selfLight = selfLight,
         )
     }
-    private fun meltPaddingPx(scope: GlassEffectScope, density: Float): Float {
+    private fun meltPaddingPx(frame: GlassMeltUniforms?, density: Float): Float {
         var pad = 0f
-        meltBinding?.let {
+        if (frame?.neighbors?.isNotEmpty() == true) meltBinding?.let {
             val reach = it.registry.config.reach.value * density
             // 分界线在两块玻璃中间：每块最多要画到 reach / 2 再留几个像素给外鼓与抗锯齿
             pad = max(pad, reach * 0.5f + 4f)
         }
-        bud?.let { pad = max(pad, it.paddingPx) }
+        if (frame?.drops?.isNotEmpty() == true) bud?.let { pad = max(pad, it.paddingPx) }
         return if (pad > 0f) ceil(pad) else 0f
     }
     private fun obtainGraphicsLayer(): GraphicsLayer =
@@ -471,9 +476,11 @@ private class DrawBackdropNode(
     }
     override fun onDetach() {
         linked = false
-        if (geometryListening) {
-            GlassMeltClock.removeGeometryListener(geometryListener)
-            geometryListening = false
+        geometryBinding?.removeGeometryListener(geometryListener)
+        geometryBinding = null
+        geometryRegistry?.let { registry ->
+            registry.removeGeometryListener(geometryListener)
+            geometryRegistry = null
         }
         meltBinding?.entry?.updatePressLight(null)
         if (ownsBinding) meltBinding?.detach()

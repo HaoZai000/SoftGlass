@@ -3,6 +3,21 @@ package com.haooz.softglass.internal
 import com.haooz.softglass.glass.GlassMeltAppearance
 import com.haooz.softglass.glass.GlassMeltUniforms
 
+/** 当前效果链正在写入哪一类实时玻璃程序。 */
+internal enum class LiveShaderVariant(val neighborSlots: Int) {
+    /** 调用方自带源码，沿用完整融球 uniform 约定。 */
+    CUSTOM(4),
+    /** 无邻居、无水滴、无高光。 */
+    PLAIN(0),
+    /** 只有自身按压高光，不包含融球邻居或水滴。 */
+    SELF_LIGHT(0),
+    MELT_1(1),
+    MELT_2(2),
+    MELT_3(3),
+    /** 四个邻居完整版本。 */
+    MELT_4(4),
+}
+
 /**
  * 正在构建的效果链外扩量与融球参数
  * 只在效果链求值期间（同步、同一线程）有值；求值结束即恢复原值。
@@ -17,6 +32,10 @@ internal object LiveShaderBuildScope {
 
     /** 融球节点的实例令牌：>0 时 shader 缓存键加后缀，uniform 互不覆盖。 */
     var instanceToken: Long = 0L
+        private set
+
+    /** 当前目标程序；决定 applySoftGlass 写哪一组 uniform。 */
+    var shaderVariant: LiveShaderVariant = LiveShaderVariant.CUSTOM
         private set
 
     /** 本次效果链求值里 applySoftGlass 实际使用的 G2 圆角（px）；没调过就是 NaN。 */
@@ -61,6 +80,16 @@ internal object LiveShaderBuildScope {
             instanceToken = previousToken
             appliedRadius = previousRadius
             appliedAppearance = previousAppearance
+        }
+    }
+
+    inline fun <R> withShaderVariant(variant: LiveShaderVariant, block: () -> R): R {
+        val previous = shaderVariant
+        shaderVariant = variant
+        try {
+            return block()
+        } finally {
+            shaderVariant = previous
         }
     }
 

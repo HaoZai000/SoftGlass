@@ -145,7 +145,8 @@ private fun Modifier.softGlassImpl(
     bud: GlassBudState?,
 ): Modifier {
     val positioned = if (melt != null) {
-        onGloballyPositioned { melt.entry.onPositioned(it) }.then(Modifier.glassMeltGeometryInvalidator())
+        onGloballyPositioned { melt.entry.onPositioned(it) }
+            .then(Modifier.glassMeltGeometryInvalidator(melt))
     } else this
     return positioned.drawWithCache {
         val sizePx = IntSize(size.width.roundToInt(), size.height.roundToInt())
