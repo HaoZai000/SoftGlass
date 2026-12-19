@@ -47,7 +47,11 @@ data class GlassDropRide(
 
 private class Spring(var x: Float = 0f, var v: Float = 0f)
 
-private class SpringSpec(val omega: Float, val zeta: Float)
+private class SpringSpec(val omega: Float, val zeta: Float) {
+    val underdamped: Boolean = zeta <= 0.9995f
+    val damping: Float = zeta * omega
+    val dampedOmega: Float = if (underdamped) omega * sqrt(1f - zeta * zeta) else 0f
+}
 
 /** 弹簧参数与 liquid-glass 的 SPRINGS 同值：ω 是角频率、ζ 是阻尼比。 */
 private object BudSprings {
@@ -115,7 +119,6 @@ class GlassBudState internal constructor(
     private var interactionScaleY = 1f
     private var interactionTx = 0f
     private var interactionTy = 0f
-
     internal var version by mutableIntStateOf(0)
         private set
 
@@ -178,13 +181,13 @@ class GlassBudState internal constructor(
     /** 展开（水滴冒出）/ 收回。由 rememberGlassBudState 同步传入的 expanded。 */
     var expanded: Boolean = false
         internal set
-
     private val bodySpring = Spring()
     private val dropSprings = Array(count.coerceIn(0, 4)) { Spring() }
     private var budClock = 0f
     private var closing = 0f
-    private var dropsCache: List<GlassDrop> = emptyList()
-    private var ridesCache: List<GlassDropRide> = emptyList()
+    // 逐帧清空复用，避免动画期间每帧新建两个列表（列表内容只在同帧绘制中读取）
+    private val dropsCache = ArrayList<GlassDrop>(count.coerceIn(0, 4))
+    private val ridesCache = ArrayList<GlassDropRide>(count.coerceIn(0, 4))
 
     /** 当前水滴列表（shader uniform 用）；会订阅 [version]。 */
     internal fun frameDrops(): List<GlassDrop> {
@@ -197,7 +200,6 @@ class GlassBudState internal constructor(
         version
         return ridesCache.getOrElse(index) { GlassDropRide(0f, 0f, 0f, 0f) }
     }
-
     val radius: Float get() = panelHeightPx * 0.5f
 
     /** 绘制层需要向四周外扩多少 px：盖住水滴的停靠位与弹簧过冲。 */
@@ -209,7 +211,6 @@ class GlassBudState internal constructor(
             val swing = (furthest - panelWidthPx * 0.5f) * Bud.overshoot
             return rightExtent + swing + 6f
         }
-
     private fun restX(index: Int): Float =
         panelWidthPx * 0.5f + gapPx + radius + index * (panelHeightPx + gapPx)
 
@@ -227,7 +228,6 @@ class GlassBudState internal constructor(
         recompute()
         version++
     }
-
     internal fun syncExpanded(value: Boolean) {
         expanded = value
     }
@@ -242,7 +242,6 @@ class GlassBudState internal constructor(
         if (stepSpring(bodySpring, if (apart) 1f else 0f, if (apart) BudSprings.body else BudSprings.back, dt)) {
             moving = true
         }
-
         for (i in 0 until count) {
             val delay = if (i == 0) Bud.wait else Bud.wait + Bud.lead + (i - 1) * Bud.stagger
             val out = apart && budClock >= delay
@@ -250,19 +249,16 @@ class GlassBudState internal constructor(
             val target = if (out) 1f else 0f
             if (stepSpring(dropSprings[i], target, spec, dt) || (apart && !out)) moving = true
         }
-
         val closingTarget = if (apart) 0f else 1f
         if (closing != closingTarget) {
             val delta = dt * 12f
             closing = if (apart) (closing - delta).coerceAtLeast(0f) else (closing + delta).coerceAtMost(1f)
             if (closing != closingTarget) moving = true
         }
-
         recompute()
         version++
         return moving
     }
-
     private fun recompute() {
         val r = radius
         val softBase = panelHeightPx * Bud.softness
@@ -271,8 +267,10 @@ class GlassBudState internal constructor(
         // d=0 时它完全藏在面板轮廓里，随后一边长大一边向停靠位移动，
         // 从面板端头鼓出一颗水珠、拉出颈部再断开成独立圆球（不是原地缩放 + 淡入）。
         val originX = panelWidthPx * 0.5f - r * Bud.seed
-        val drops = ArrayList<GlassDrop>(count)
-        val rides = ArrayList<GlassDropRide>(count)
+        val drops = dropsCache
+        val rides = ridesCache
+        drops.clear()
+        rides.clear()
         val shrinkInPlace = collapseInPlace && !expanded
         val interactionScale = 0.5f * (interactionScaleX + interactionScaleY)
         for (i in 0 until count) {
@@ -323,8 +321,6 @@ class GlassBudState internal constructor(
                 )
             }
         }
-        dropsCache = drops
-        ridesCache = rides
     }
 }
 
@@ -387,21 +383,20 @@ fun Modifier.glassBudRide(state: GlassBudState, index: Int): Modifier = graphics
 private fun stepSpring(s: Spring, target: Float, spec: SpringSpec, dt: Float): Boolean {
     val d = s.x - target
     val omega = spec.omega
-    val zeta = spec.zeta
-    if (zeta > 0.9995f) {
+    if (!spec.underdamped) {
         val b = s.v + omega * d
         val e = exp(-omega * dt)
         s.x = target + (d + b * dt) * e
         s.v = (s.v - omega * b * dt) * e
     } else {
-        val wd = omega * sqrt(1f - zeta * zeta)
-        val b = (s.v + zeta * omega * d) / wd
-        val e = exp(-zeta * omega * dt)
+        val wd = spec.dampedOmega
+        val b = (s.v + spec.damping * d) / wd
+        val e = exp(-spec.damping * dt)
         val cosT = cos(wd * dt)
         val sinT = sin(wd * dt)
         val x = (d * cosT + b * sinT) * e
         s.x = target + x
-        s.v = e * wd * (b * cosT - d * sinT) - zeta * omega * x
+        s.v = e * wd * (b * cosT - d * sinT) - spec.damping * x
     }
     // 阈值跟目标量级走，像素弹簧不会在看不见的尾巴上一直抖
     val scale = max(1f, abs(target))

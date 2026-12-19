@@ -173,8 +173,6 @@ uniform float4 uAppG0;
 uniform float4 uAppG1;
 uniform float4 uAppG2;
 uniform float4 uAppG3;
-// 按压光斑：A = (x, y, radius, intensity)，B = (ambient, diffuse, heightRatio, noise)
-// SelfLight 是自身光斑；Light0..3 按邻居索引对齐，shader 用外观权重让高光在颈部淡出。
 uniform float4 uSelfLightA;
 uniform float4 uSelfLightB;
 uniform float4 uLightA0;
@@ -198,10 +196,6 @@ float glassRoundBox(float2 p, float2 halfSize, float radius) {
     return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
 }
 
-// 两场平滑并集，并按权重混梯度（smin 的真实梯度就是 mix(∇a, ∇b, h)，桥面才连续）。
-// 这里刻意不 normalize：颈部中心是并集场的鞍点，两侧法线正好相反、加权和趋近 0，
-// 这时表面斜率本来就是 0（法线朝正前方），保持原长折射/高光才会顺着曲率平滑收拢；
-// 一 normalize 就把 0 方向放大成单位向量，钉出「尖尖的」折射折痕。
 float glassMeltStep(float sdA, float2 nA, float sdB, float2 nB, float k, out float2 nrm) {
     float h = clamp(0.5 + 0.5 * (sdA - sdB) / k, 0.0, 1.0);
     float sd = mix(sdA, sdB, h) - k * h * (1.0 - h);
@@ -209,9 +203,6 @@ float glassMeltStep(float sdA, float2 nA, float sdB, float2 nB, float k, out flo
     return sd;
 }
 
-// 邻居的精确 G2 场（root 像素系）：P = 像素相对本节点中心的 root 偏移。
-// 邻居在自己的未缩放局部系里求 G2（和它算自己是同一份几何），按它的视觉缩放映射到 root 再并集。
-// 两块玻璃算出来的并集场逐像素一致，颈部分界才没有缝；按压缩放 / 拖动拉伸时邻居的形状也跟着变。
 float glassNeighborSd(float2 P, float4 box, float4 shape, float4 xf,
         float4 ga, float4 gb, float4 gc, float4 gd, float4 ge, float4 gf, float4 gg,
         float reach, out float2 nrm) {
@@ -273,6 +264,20 @@ float glassMeltSelf(float2 p, float2 halfSize, float reach, out float2 nrm) {
     return sd;
 }
 
+// 融球归属权重：对数距离差 → softmax 权重。
+// 下限给刚接触时的柔和收尾；上限防止 k 变大后过渡带铺到半个桥面，看起来像宽色带。
+float glassMeltOwnership(float diff, float k) {
+    float tau = clamp(0.39 * k, 3.6, 10.0);
+    return exp(clamp(diff / tau, -8.0, 8.0));
+}
+
+// 高光单独用更宽的归属刻度：颜色可以较快交棒，按压光源却要跨过边界缓慢淡出，
+// 否则窄权重会在分界处把高光压成一道硬边。
+float glassMeltLightOwnership(float diff, float k) {
+    float tau = clamp(0.75 * k, 18.0, 36.0);
+    return exp(clamp(diff / tau, -8.0, 8.0));
+}
+
 // 自身（含水滴，局部系）转成 root 像素系的场与梯度。
 float glassMeltSelfW(float2 p, float2 halfSize, float2 S, float D, float reach, out float2 nrm) {
     float2 nl;
@@ -285,71 +290,102 @@ float glassMeltSelfW(float2 p, float2 halfSize, float2 S, float D, float reach, 
 
 // 自身 + 最多 4 块靠近的邻居玻璃，全部融成一个身体。
 // 并集统一在 root 像素系里做（两层的 sd / k / 分界都同单位），最后换算回本节点局部系。
-float glassMeltField(float2 p, float2 halfSize, float reach, out float2 nrm, out float4 aw) {
+float glassMeltField(float2 p, float2 halfSize, float reach, out float2 nrm, out float4 aw,
+        out float selfSdOut, out float4 nearSide, out float lightWs, out float4 lightAw) {
     float2 S = max(abs(uSelfXform.xy), float2(1e-3));
     float D = max(uSelfXform.z, 1e-3);
     float2 P = p * S;
     float2 nW;
     float selfSd = glassMeltSelfW(p, halfSize, S, D, reach / D, nW);
+    selfSdOut = selfSd;
+    nearSide = float4(1e30);
     float sdW = selfSd;
     float w0 = 0.0;
     float w1 = 0.0;
     float w2 = 0.0;
     float w3 = 0.0;
+    float lw0 = 0.0;
+    float lw1 = 0.0;
+    float lw2 = 0.0;
+    float lw3 = 0.0;
+    bool lightsActive = uSelfLightA.w + uLightA0.w + uLightA1.w + uLightA2.w + uLightA3.w > 0.0001;
     if (uMeltCount > 0.5) {
         float k = max(uMeltShape0.y, 1e-3);
         float rough = glassRoundBox(P - uMeltBox0.xy, uMeltBox0.zw * max(abs(uMeltXform0.xy), float2(1e-3)) + 1.0, 0.0);
-        if (rough - sdW < k + 12.0) {
-            float2 nn; float2 n;
+        bool nearField = rough - sdW < k + 12.0;
+        if (nearField || lightsActive) {
+            float2 nn = float2(0.0); float2 n = float2(0.0);
             float d = glassNeighborSd(P, uMeltBox0, uMeltShape0, uMeltXform0,
                 uNearA0, uNearB0, uNearC0, uNearD0, uNearE0, uNearF0, uNearG0, reach, nn);
-            float tau = max(0.42 * k, 2.0);
-            w0 = exp(clamp((selfSd - d) / tau, -8.0, 8.0));
-            sdW = glassMeltStep(d, nn, sdW, nW, k, n);
-            nW = n;
+            float diff = selfSd - d;
+            if (lightsActive) lw0 = glassMeltLightOwnership(diff, k);
+            if (nearField) {
+                w0 = glassMeltOwnership(diff, k);
+                nearSide.x = diff;
+                sdW = glassMeltStep(d, nn, sdW, nW, k, n);
+                nW = n;
+            }
         }
     }
     if (uMeltCount > 1.5) {
         float k = max(uMeltShape1.y, 1e-3);
         float rough = glassRoundBox(P - uMeltBox1.xy, uMeltBox1.zw * max(abs(uMeltXform1.xy), float2(1e-3)) + 1.0, 0.0);
-        if (rough - sdW < k + 12.0) {
-            float2 nn; float2 n;
+        bool nearField = rough - sdW < k + 12.0;
+        if (nearField || lightsActive) {
+            float2 nn = float2(0.0); float2 n = float2(0.0);
             float d = glassNeighborSd(P, uMeltBox1, uMeltShape1, uMeltXform1,
                 uNearA1, uNearB1, uNearC1, uNearD1, uNearE1, uNearF1, uNearG1, reach, nn);
-            float tau = max(0.42 * k, 2.0);
-            w1 = exp(clamp((selfSd - d) / tau, -8.0, 8.0));
-            sdW = glassMeltStep(d, nn, sdW, nW, k, n);
-            nW = n;
+            float diff = selfSd - d;
+            if (lightsActive) lw1 = glassMeltLightOwnership(diff, k);
+            if (nearField) {
+                w1 = glassMeltOwnership(diff, k);
+                nearSide.y = diff;
+                sdW = glassMeltStep(d, nn, sdW, nW, k, n);
+                nW = n;
+            }
         }
     }
     if (uMeltCount > 2.5) {
         float k = max(uMeltShape2.y, 1e-3);
         float rough = glassRoundBox(P - uMeltBox2.xy, uMeltBox2.zw * max(abs(uMeltXform2.xy), float2(1e-3)) + 1.0, 0.0);
-        if (rough - sdW < k + 12.0) {
-            float2 nn; float2 n;
+        bool nearField = rough - sdW < k + 12.0;
+        if (nearField || lightsActive) {
+            float2 nn = float2(0.0); float2 n = float2(0.0);
             float d = glassNeighborSd(P, uMeltBox2, uMeltShape2, uMeltXform2,
                 uNearA2, uNearB2, uNearC2, uNearD2, uNearE2, uNearF2, uNearG2, reach, nn);
-            float tau = max(0.42 * k, 2.0);
-            w2 = exp(clamp((selfSd - d) / tau, -8.0, 8.0));
-            sdW = glassMeltStep(d, nn, sdW, nW, k, n);
-            nW = n;
+            float diff = selfSd - d;
+            if (lightsActive) lw2 = glassMeltLightOwnership(diff, k);
+            if (nearField) {
+                w2 = glassMeltOwnership(diff, k);
+                nearSide.z = diff;
+                sdW = glassMeltStep(d, nn, sdW, nW, k, n);
+                nW = n;
+            }
         }
     }
     if (uMeltCount > 3.5) {
         float k = max(uMeltShape3.y, 1e-3);
         float rough = glassRoundBox(P - uMeltBox3.xy, uMeltBox3.zw * max(abs(uMeltXform3.xy), float2(1e-3)) + 1.0, 0.0);
-        if (rough - sdW < k + 12.0) {
-            float2 nn; float2 n;
+        bool nearField = rough - sdW < k + 12.0;
+        if (nearField || lightsActive) {
+            float2 nn = float2(0.0); float2 n = float2(0.0);
             float d = glassNeighborSd(P, uMeltBox3, uMeltShape3, uMeltXform3,
                 uNearA3, uNearB3, uNearC3, uNearD3, uNearE3, uNearF3, uNearG3, reach, nn);
-            float tau = max(0.42 * k, 2.0);
-            w3 = exp(clamp((selfSd - d) / tau, -8.0, 8.0));
-            sdW = glassMeltStep(d, nn, sdW, nW, k, n);
-            nW = n;
+            float diff = selfSd - d;
+            if (lightsActive) lw3 = glassMeltLightOwnership(diff, k);
+            if (nearField) {
+                w3 = glassMeltOwnership(diff, k);
+                nearSide.w = diff;
+                sdW = glassMeltStep(d, nn, sdW, nW, k, n);
+                nW = n;
+            }
         }
     }
     float sw = 1.0 + w0 + w1 + w2 + w3;
     aw = float4(w0, w1, w2, w3) / max(sw, 1e-5);
+    float lsw = 1.0 + lw0 + lw1 + lw2 + lw3;
+    lightWs = 1.0 / max(lsw, 1e-5);
+    lightAw = float4(lw0, lw1, lw2, lw3) / max(lsw, 1e-5);
     nrm = nW * S / D;
     return sdW / D;
 }
@@ -357,15 +393,20 @@ float glassMeltField(float2 p, float2 halfSize, float reach, out float2 nrm, out
 // 单个邻居的分界系数（root 像素系）：先用 round-box 场粗判，只有分界带里才解邻居的精确 G2 场。
 float glassCoverTerm(float2 P, float selfSdW, float4 box, float4 shape, float4 xf,
         float4 ga, float4 gb, float4 gc, float4 gd, float4 ge, float4 gf, float4 gg,
-        float fade, float reach, float baseAlpha) {
+        float fade, float reach, float baseAlpha, float cachedSide) {
     float rough = glassRoundBox(P - box.xy, box.zw * max(abs(xf.xy), float2(1e-3)), shape.x);
     float approx = selfSdW - rough;
     float band = fade + 12.0;
     if (approx > band) return 0.0;
     if (approx < -band) return 1.0;
-    float2 nn;
-    float d = glassNeighborSd(P, box, shape, xf, ga, gb, gc, gd, ge, gf, gg, reach, nn);
-    float side = selfSdW - d;
+    float side;
+    if (cachedSide < 1e29) {
+        side = cachedSide;
+    } else {
+        float2 nn;
+        float d = glassNeighborSd(P, box, shape, xf, ga, gb, gc, gd, ge, gf, gg, reach, nn);
+        side = selfSdW - d;
+    }
     if (shape.z > 0.5) {
         float cN = smoothstep(-fade, fade, side);
         return clamp((1.0 - cN) / max(1.0 - baseAlpha * cN, 1e-5), 0.0, 1.0);
@@ -373,28 +414,29 @@ float glassCoverTerm(float2 P, float selfSdW, float4 box, float4 shape, float4 x
     return 1.0 - smoothstep(-fade, fade, side);
 }
 
-float glassMeltCover(float2 p, float2 halfSize, float reach, float baseAlpha) {
+float glassMeltCover(float2 p, float reach, float baseAlpha, float selfSdW, float4 nearSide) {
     float2 S = max(abs(uSelfXform.xy), float2(1e-3));
-    float D = max(uSelfXform.z, 1e-3);
     float2 P = p * S;
-    float2 dummy;
-    float selfSdW = glassMeltSelf(p, halfSize, reach / D, dummy) * D;
     float cover = 1.0;
     if (uMeltCount > 0.5) {
         cover *= glassCoverTerm(P, selfSdW, uMeltBox0, uMeltShape0, uMeltXform0,
-            uNearA0, uNearB0, uNearC0, uNearD0, uNearE0, uNearF0, uNearG0, uMeltFade, reach, baseAlpha);
+            uNearA0, uNearB0, uNearC0, uNearD0, uNearE0, uNearF0, uNearG0, uMeltFade, reach, baseAlpha,
+            nearSide.x);
     }
     if (uMeltCount > 1.5) {
         cover *= glassCoverTerm(P, selfSdW, uMeltBox1, uMeltShape1, uMeltXform1,
-            uNearA1, uNearB1, uNearC1, uNearD1, uNearE1, uNearF1, uNearG1, uMeltFade, reach, baseAlpha);
+            uNearA1, uNearB1, uNearC1, uNearD1, uNearE1, uNearF1, uNearG1, uMeltFade, reach, baseAlpha,
+            nearSide.y);
     }
     if (uMeltCount > 2.5) {
         cover *= glassCoverTerm(P, selfSdW, uMeltBox2, uMeltShape2, uMeltXform2,
-            uNearA2, uNearB2, uNearC2, uNearD2, uNearE2, uNearF2, uNearG2, uMeltFade, reach, baseAlpha);
+            uNearA2, uNearB2, uNearC2, uNearD2, uNearE2, uNearF2, uNearG2, uMeltFade, reach, baseAlpha,
+            nearSide.z);
     }
     if (uMeltCount > 3.5) {
         cover *= glassCoverTerm(P, selfSdW, uMeltBox3, uMeltShape3, uMeltXform3,
-            uNearA3, uNearB3, uNearC3, uNearD3, uNearE3, uNearF3, uNearG3, uMeltFade, reach, baseAlpha);
+            uNearA3, uNearB3, uNearC3, uNearD3, uNearE3, uNearF3, uNearG3, uMeltFade, reach, baseAlpha,
+            nearSide.w);
     }
     return cover;
 }

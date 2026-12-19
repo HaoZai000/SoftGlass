@@ -39,6 +39,23 @@ private class SoftGlassProgramSlot(val keyBackdrop: SoftGlassBackdrop) {
     var appliedStyle: SoftGlassStyle? = null
     var levelA = Int.MIN_VALUE
     var levelB = Int.MIN_VALUE
+
+    /** 上一次真正灌入的尺寸 / 圆角：同面板连续绘制不再重复写 G2 uniform。 */
+    var sizeWidth = Float.NaN
+    var sizeHeight = Float.NaN
+    var sizeRadius = Float.NaN
+
+    /** 融球 uniform 已处于无邻居 / 无水滴默认态时，可以整段跳过重灌。 */
+    var meltUniformsDefaulted = false
+
+    /** 每个邻居槽上次灌入的 G2 几何数组引用。 */
+    val neighborGeometryRefs = arrayOfNulls<FloatArray>(4)
+
+    /** 邻居 / 水滴活动槽位掩码：只重置上一次真正用过的槽。 */
+    var neighborInitialized = false
+    var neighborActiveMask = 0
+    var dropInitialized = false
+    var dropActiveMask = 0
 }
 
 /**
@@ -51,7 +68,6 @@ private object SoftGlassPrograms {
     private const val MAX_SLOTS = 4
     private val slots = ArrayList<SoftGlassProgramSlot>(MAX_SLOTS)
     private var unavailable = false
-
     fun obtain(backdrop: SoftGlassBackdrop): SoftGlassProgramSlot? {
         if (unavailable) return null
         slots.firstOrNull { it.keyBackdrop === backdrop }?.let {
@@ -73,10 +89,10 @@ private object SoftGlassPrograms {
 /**
  * 为单个面板绘制柔光玻璃；逐帧只更新 `uOrigin` / `uTexMap` / `uBlendT` 与融球帧。
  *
- * 融球默认开启：不传 [melt] 时自动挂到所在 [com.haooz.softglass.melt.GlassMeltGroup]，
- * 不在组里则挂到全局共享注册表，任意柔光控件靠近都能融在一起；重叠层不参与。
+ * 融球显式开启：[meltEnabled] 为 true 或传入 [melt] 时，自动挂到所在
+ * [com.haooz.softglass.melt.GlassMeltGroup]；不在组里则挂到全局共享注册表，重叠层不参与。
  *
- * @param melt 融球句柄（`rememberGlassMeltBinding()`）；传 null 自动接入
+ * @param melt 显式融球句柄（`rememberGlassMeltBinding()`）；默认 null 不参与
  * @param bud 水滴链状态：最多 4 颗圆水滴从面板末端冒出
  */
 fun Modifier.softGlass(
@@ -140,14 +156,11 @@ private fun Modifier.softGlassImpl(
         }
         val glassRadius = rawRadius.coerceIn(0f, minOf(size.width, size.height) * 0.5f)
         val surfaceBackdrop = backdrop
-
         onDrawBehind {
             redraw()
-
             val slot = if (surfaceBackdrop != null && sizePx.width > 0) {
                 SoftGlassPrograms.obtain(surfaceBackdrop)
             } else null
-
             if (slot == null || surfaceBackdrop == null) {
                 drawRect(Color.White.copy(alpha = 0.14f))
                 return@onDrawBehind
@@ -157,9 +170,16 @@ private fun Modifier.softGlassImpl(
             val levels = surfaceBackdrop.levelPair(style.smallBlurRadius * texMap[0])
             val o = origin()
 
-            // 逐绘制写入：尺寸/圆角随动画变化不触发重编译
-            slot.program.applySizeAndRadius(sizePx, glassRadius)
-
+            // 逐绘制写入：尺寸/圆角随动画变化不触发重编译；值不变时跳过重复写参
+            if (slot.sizeWidth != sizePx.width.toFloat() ||
+                slot.sizeHeight != sizePx.height.toFloat() ||
+                slot.sizeRadius != glassRadius
+            ) {
+                slot.program.applySizeAndRadius(sizePx, glassRadius)
+                slot.sizeWidth = sizePx.width.toFloat()
+                slot.sizeHeight = sizePx.height.toFloat()
+                slot.sizeRadius = glassRadius
+            }
             if (slot.appliedStyle != style ||
                 slot.levelA != levels.a || slot.levelB != levels.b
             ) {
@@ -188,7 +208,7 @@ private fun Modifier.softGlassImpl(
             val meltFrame = if (binding != null || budState != null) {
                 val rect = binding?.entry?.currentRect()
                 val neighbors = if (binding != null && rect != null && sizePx.width > 0) {
-                    binding.neighbors(rect.copy(radius = glassRadius), density.density)
+                    binding.neighbors(rect, density.density)
                 } else emptyList()
                 val drops = budState?.frameDrops() ?: emptyList()
                 if (neighbors.isEmpty() && drops.isEmpty()) null
@@ -205,7 +225,6 @@ private fun Modifier.softGlassImpl(
                     )
                 }
             } else null
-
             val meltPad = if (meltFrame != null) {
                 var pad = budState?.paddingPx ?: 0f
                 binding?.let {
@@ -213,9 +232,10 @@ private fun Modifier.softGlassImpl(
                 }
                 ceil(pad)
             } else 0f
-
-            slot.program.applyMeltProgramUniforms(meltFrame)
-
+            if (meltFrame != null || !slot.meltUniformsDefaulted) {
+                slot.program.applyMeltProgramUniforms(meltFrame, slot)
+                slot.meltUniformsDefaulted = meltFrame == null
+            }
             slot.program.setFloat4("uTexMap", texMap[0], texMap[1], texMap[2], texMap[3])
             slot.program.setFloat("uBlendT", levels.t)
             drawIntoCanvas { canvas ->
@@ -273,7 +293,10 @@ private fun GlassShaderProgram.applySizeAndRadius(
  * 与实时路径的 [applyMeltUniforms] 同一套命名，只是这边是强类型 program 接口。
  * 主体 shader 不做采样钳制，没有 uMeltBleed 这个 uniform（会被 SkSL 当死代码裁掉，不能灌）。
  */
-private fun GlassShaderProgram.applyMeltProgramUniforms(frame: GlassMeltUniforms?) {
+private fun GlassShaderProgram.applyMeltProgramUniforms(
+    frame: GlassMeltUniforms?,
+    slot: SoftGlassProgramSlot,
+) {
     val neighbors = frame?.neighbors
     val count = (neighbors?.size ?: 0).coerceAtMost(4)
     setFloat("uMeltCount", count.toFloat())
@@ -284,52 +307,73 @@ private fun GlassShaderProgram.applyMeltProgramUniforms(frame: GlassMeltUniforms
         frame?.selfDistScale ?: 1f,
         0f,
     )
-    for (i in 0 until 4) {
-        val n = neighbors?.getOrNull(i)
-        if (i < count && n != null) {
-            setFloat4("uMeltBox$i", n.centerX, n.centerY, n.halfWidth, n.halfHeight)
-            setFloat4(
-                "uMeltShape$i",
-                n.cornerRadius.coerceAtLeast(0f),
-                n.softness.coerceAtLeast(1e-3f),
-                if (n.above) 1f else 0f,
-                0f,
-            )
-            setFloat4("uMeltXform$i", n.scaleX, n.scaleY, n.distScale, 0f)
-            val g = n.geometry
-            if (g.size >= 28) {
-                setFloat4("uNearA$i", g[0], g[1], g[2], g[3])
-                setFloat4("uNearB$i", g[4], g[5], g[6], g[7])
-                setFloat4("uNearC$i", g[8], g[9], g[10], g[11])
-                setFloat4("uNearD$i", g[12], g[13], g[14], g[15])
-                setFloat4("uNearE$i", g[16], g[17], g[18], g[19])
-                setFloat4("uNearF$i", g[20], g[21], g[22], g[23])
-                setFloat4("uNearG$i", g[24], g[25], g[26], g[27])
+    val activeMask = (1 shl count) - 1
+    if (!slot.neighborInitialized || activeMask != 0 || slot.neighborActiveMask != 0) {
+        val prevMask = slot.neighborActiveMask
+        val initialized = slot.neighborInitialized
+        for (i in 0 until 4) {
+            val n = neighbors?.getOrNull(i)
+            if (i < count && n != null) {
+                setFloat4(meltBoxUniformNames[i], n.centerX, n.centerY, n.halfWidth, n.halfHeight)
+                setFloat4(
+                    meltShapeUniformNames[i],
+                    n.cornerRadius.coerceAtLeast(0f),
+                    n.softness.coerceAtLeast(1e-3f),
+                    if (n.above) 1f else 0f,
+                    0f,
+                )
+                setFloat4(meltXformUniformNames[i], n.scaleX, n.scaleY, n.distScale, 0f)
+                val g = n.geometry
+                if (g.size >= 28 && slot.neighborGeometryRefs[i] !== g) {
+                    setFloat4(nearAUniformNames[i], g[0], g[1], g[2], g[3])
+                    setFloat4(nearBUniformNames[i], g[4], g[5], g[6], g[7])
+                    setFloat4(nearCUniformNames[i], g[8], g[9], g[10], g[11])
+                    setFloat4(nearDUniformNames[i], g[12], g[13], g[14], g[15])
+                    setFloat4(nearEUniformNames[i], g[16], g[17], g[18], g[19])
+                    setFloat4(nearFUniformNames[i], g[20], g[21], g[22], g[23])
+                    setFloat4(nearGUniformNames[i], g[24], g[25], g[26], g[27])
+                    slot.neighborGeometryRefs[i] = g
+                }
+            } else if (!initialized || (prevMask and (1 shl i)) != 0) {
+                setFloat4(meltBoxUniformNames[i], 0f, 0f, 1f, 1f)
+                setFloat4(meltShapeUniformNames[i], 0f, 1f, 0f, 0f)
+                setFloat4(meltXformUniformNames[i], 1f, 1f, 1f, 0f)
             }
-        } else {
-            setFloat4("uMeltBox$i", 0f, 0f, 1f, 1f)
-            setFloat4("uMeltShape$i", 0f, 1f, 0f, 0f)
-            setFloat4("uMeltXform$i", 1f, 1f, 1f, 0f)
         }
+        slot.neighborInitialized = true
+        slot.neighborActiveMask = activeMask
     }
     val drops = frame?.drops
     val dropCount = (drops?.size ?: 0).coerceAtMost(4)
     setFloat("uDropCount", dropCount.toFloat())
-    for (i in 0 until 4) {
-        val d = drops?.getOrNull(i)
-        if (i < dropCount && d != null) {
-            setFloat4("uDrop$i", d.x, d.y, d.radius.coerceAtLeast(0f), d.softness.coerceAtLeast(1e-3f))
-            setFloat4(
-                "uDropR$i",
-                d.radiusX.coerceAtLeast(0f),
-                d.radiusY.coerceAtLeast(0f),
-                0f,
-                0f,
-            )
-        } else {
-            setFloat4("uDrop$i", 0f, 0f, 0f, 0f)
-            setFloat4("uDropR$i", 0f, 0f, 0f, 0f)
+    val dropMask = (1 shl dropCount) - 1
+    if (!slot.dropInitialized || dropMask != 0 || slot.dropActiveMask != 0) {
+        val prevMask = slot.dropActiveMask
+        val initialized = slot.dropInitialized
+        for (i in 0 until 4) {
+            val d = drops?.getOrNull(i)
+            if (i < dropCount && d != null) {
+                setFloat4(
+                    dropUniformNames[i],
+                    d.x,
+                    d.y,
+                    d.radius.coerceAtLeast(0f),
+                    d.softness.coerceAtLeast(1e-3f),
+                )
+                setFloat4(
+                    dropRUniformNames[i],
+                    d.radiusX.coerceAtLeast(0f),
+                    d.radiusY.coerceAtLeast(0f),
+                    0f,
+                    0f,
+                )
+            } else if (!initialized || (prevMask and (1 shl i)) != 0) {
+                setFloat4(dropUniformNames[i], 0f, 0f, 0f, 0f)
+                setFloat4(dropRUniformNames[i], 0f, 0f, 0f, 0f)
+            }
         }
+        slot.dropInitialized = true
+        slot.dropActiveMask = dropMask
     }
     setFloat("uMeltFade", frame?.fadePx ?: 0f)
 }
@@ -346,7 +390,6 @@ private fun GlassShaderProgram.applyStyleUniforms(style: SoftGlassStyle) {
     val edgePx = style.edgeWidth
     setFloat("uEdgePx", edgePx)
     setFloat("uInvEdgePow", 1f / style.edgePow.coerceAtLeast(0.05f))
-
     val ld = style.lightDirection
     setFloat3("uLightDir", ld.first, ld.second, ld.third)
     val cosA = cos(style.lightAngleRange * PI.toFloat() * 0.5f)
@@ -368,11 +411,9 @@ private fun GlassShaderProgram.applySamplingUniforms(
     val a = levels[levelA.coerceIn(0, levels.lastIndex)]
     val b = levels[levelB.coerceIn(0, levels.lastIndex)]
     val coarse = levels.last()
-
     setSampler("uWallpaperA", a)
     setSampler("uWallpaperB", b)
     setSampler("uWallpaperCoarse", coarse)
-
     setFloat2("uTexSizeA", a.width.toFloat(), a.height.toFloat())
     setFloat2("uTexSizeB", b.width.toFloat(), b.height.toFloat())
     setFloat2("uTexSizeCoarse", coarse.width.toFloat(), coarse.height.toFloat())
@@ -390,7 +431,6 @@ private fun GlassShaderProgram.applyBodyUniforms(
 ) {
     applyStyleUniforms(style)
     applySamplingUniforms(backdrop, levelA, levelB)
-
     val refractionScale = style.refractionScale.coerceAtLeast(0f)
     setFloat("uEdgePow", style.edgePow.coerceAtLeast(0.05f))
     setFloat("uThicknessPx", style.thickness * refractionScale)
@@ -430,7 +470,6 @@ private fun GlassShaderProgram.applyBodyUniforms(
     val gc = style.glassColor
     setFloat4("uGlassColor", gc.red, gc.green, gc.blue, style.glassColorMix)
     setFloat("uDebug", style.debugView.toFloat())
-
     setFloat("uDarker", style.darker)
     val dc = style.darkerColor
     setFloat3("uDarkerColor", dc.red, dc.green, dc.blue)

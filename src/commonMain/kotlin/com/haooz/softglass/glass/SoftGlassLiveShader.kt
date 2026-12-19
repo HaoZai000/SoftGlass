@@ -172,69 +172,96 @@ float3 glassOverlayColor(float3 base, float3 src, float a) {
     return mix(base, over, clamp(a, 0.0, 1.0));
 }
 
-// 与 InteractiveHighlight 的 SpotlightShader 同一套公式，但按本节点局部坐标求值：
-// 融球邻居的 shader 也能把自己的光斑铺到并集场另一侧，颈部高光连续不断。
-float4 glassSpotLightAt(float2 fragCoord, float2 pos, float4 la, float4 lb) {
+// 与 InteractiveHighlight 的 SpotlightShader 同一套几何公式，但先只算线性辐亮度：
+// 多个光源按融球归属权重混合后，再做一次 clamp / 噪声 / Overlay，和颜色一样先插值后着色。
+// p 是面板中心原点的局部 px，pos 是光源相对面板中心的偏移。
+float3 glassSpotLightRaw(float2 p, float2 pos, float4 la, float4 lb) {
     float radius = la.z;
     float intensity = la.w;
-    if (intensity <= 0.0001 || radius <= 0.0001) { return float4(0.0); }
-    float2 delta = fragCoord - pos;
+    if (intensity <= 0.0001 || radius <= 0.0001) { return float3(0.0); }
+    float2 delta = p - pos;
     float lightH = radius * max(lb.z, 1e-3);
     float3 L = float3(delta, lightH);
     float dist = length(L);
-    if (dist >= radius) { return float4(0.0); }
     L = L / max(dist, 1e-5);
     float diff = max(L.z, 0.0);
     float3 lighting = (lb.x + lb.y * diff) * float3(1.0);
     const float spotIntensity = 1.5;
     float att = 1.0 - smoothstep(0.0, 1.0, dist / radius);
-    lighting *= att * spotIntensity * intensity;
-    float alpha = clamp(glassSpotLuma(lighting), 0.0, 1.0);
+    return lighting * att * spotIntensity * intensity;
+}
 
-    float noiseOn = step(0.001, lb.w);
-    float2 uv = fragCoord * 9.259e-4;
-    float n = clamp((glassSpotNoise(uv) - 0.5) * lb.w + 0.5, 0.0, 1.0);
+// 高光使用独立的更宽归属权重。各光源先按权重在线性空间相加，最后只做一次
+// 噪声 / softLight / Overlay；噪声坐标跟光源所属节点走，邻接 shader 会落到同一世界位置。
+float3 glassApplyLights(float3 color, float2 p, float ws, float4 aw) {
+    float3 lighting = float3(0.0);
+    float2 noiseCoord = float2(0.0);
+    float noiseWeight = 0.0;
+    float noiseStrengthWeighted = 0.0;
+    float2 selfScale = max(abs(uSelfXform.xy), float2(1e-3));
+
+    float3 l = glassSpotLightRaw(p, uSelfLightA.xy, uSelfLightA, uSelfLightB) * ws;
+    float c = glassSpotLuma(l);
+    lighting += l;
+    noiseCoord += p * c;
+    noiseWeight += c;
+    noiseStrengthWeighted += uSelfLightB.w * c;
+
+    if (aw.x > 0.0001) {
+        float3 ni = glassSpotLightRaw(p, uLightA0.xy, uLightA0, uLightB0) * aw.x;
+        float nc = glassSpotLuma(ni);
+        float2 ownerCoord = (p * selfScale - uMeltBox0.xy) /
+            max(abs(uMeltXform0.xy), float2(1e-3));
+        lighting += ni;
+        noiseCoord += ownerCoord * nc;
+        noiseWeight += nc;
+        noiseStrengthWeighted += uLightB0.w * nc;
+    }
+    if (aw.y > 0.0001) {
+        float3 ni = glassSpotLightRaw(p, uLightA1.xy, uLightA1, uLightB1) * aw.y;
+        float nc = glassSpotLuma(ni);
+        float2 ownerCoord = (p * selfScale - uMeltBox1.xy) /
+            max(abs(uMeltXform1.xy), float2(1e-3));
+        lighting += ni;
+        noiseCoord += ownerCoord * nc;
+        noiseWeight += nc;
+        noiseStrengthWeighted += uLightB1.w * nc;
+    }
+    if (aw.z > 0.0001) {
+        float3 ni = glassSpotLightRaw(p, uLightA2.xy, uLightA2, uLightB2) * aw.z;
+        float nc = glassSpotLuma(ni);
+        float2 ownerCoord = (p * selfScale - uMeltBox2.xy) /
+            max(abs(uMeltXform2.xy), float2(1e-3));
+        lighting += ni;
+        noiseCoord += ownerCoord * nc;
+        noiseWeight += nc;
+        noiseStrengthWeighted += uLightB2.w * nc;
+    }
+    if (aw.w > 0.0001) {
+        float3 ni = glassSpotLightRaw(p, uLightA3.xy, uLightA3, uLightB3) * aw.w;
+        float nc = glassSpotLuma(ni);
+        float2 ownerCoord = (p * selfScale - uMeltBox3.xy) /
+            max(abs(uMeltXform3.xy), float2(1e-3));
+        lighting += ni;
+        noiseCoord += ownerCoord * nc;
+        noiseWeight += nc;
+        noiseStrengthWeighted += uLightB3.w * nc;
+    }
+
+    float alpha = glassSpotLuma(lighting);
+    if (alpha <= 0.0001) { return color; }
+    float noiseStrength = noiseWeight > 0.0001 ? noiseStrengthWeighted / noiseWeight : 0.0;
+    float noiseOn = step(0.001, noiseStrength);
+    float2 uv = (noiseWeight > 0.0001 ? noiseCoord / noiseWeight : p) * 9.259e-4;
+    float n = clamp((glassSpotNoise(uv) - 0.5) * noiseStrength + 0.5, 0.0, 1.0);
     float mask = max(max(lighting.r, lighting.g), lighting.b);
     float fadeAlpha = clamp(glassSpotSoftLight(n, mask), 0.0, 1.0);
     float noiseDelta = clamp(abs(fadeAlpha - mask), 0.0, 1.0);
     lighting += float3(noiseDelta) * noiseOn;
     // 原 SpotlightShader 以预乘色输出 (lighting, alpha)，Overlay 混合前等价于
     // 非预乘颜色 = lighting / alpha；直接拿 lighting 当源色会把亮色按钮压暗。
-    float3 srcRgb = lighting / max(alpha, 1e-4);
-    return float4(srcRgb, alpha);
-}
-
-// 高光与颜色共用同一组并集场权重：被按成员的高光在颈部按权重淡出，
-// 未按成员不会整块被打亮；两侧 shader 在同一像素得到完全相同的高光强度。
-float3 glassApplyLights(float3 color, float2 fragCoord, float2 shapeCenter, float ws, float4 aw) {
-    float3 premul = float3(0.0);
-    float alphaSum = 0.0;
-    float4 lt = glassSpotLightAt(fragCoord, shapeCenter + uSelfLightA.xy, uSelfLightA, uSelfLightB);
-    premul += lt.rgb * lt.a * ws;
-    alphaSum += lt.a * ws;
-    if (aw.x > 0.0001) {
-        lt = glassSpotLightAt(fragCoord, shapeCenter + uLightA0.xy, uLightA0, uLightB0);
-        premul += lt.rgb * lt.a * aw.x;
-        alphaSum += lt.a * aw.x;
-    }
-    if (aw.y > 0.0001) {
-        lt = glassSpotLightAt(fragCoord, shapeCenter + uLightA1.xy, uLightA1, uLightB1);
-        premul += lt.rgb * lt.a * aw.y;
-        alphaSum += lt.a * aw.y;
-    }
-    if (aw.z > 0.0001) {
-        lt = glassSpotLightAt(fragCoord, shapeCenter + uLightA2.xy, uLightA2, uLightB2);
-        premul += lt.rgb * lt.a * aw.z;
-        alphaSum += lt.a * aw.z;
-    }
-    if (aw.w > 0.0001) {
-        lt = glassSpotLightAt(fragCoord, shapeCenter + uLightA3.xy, uLightA3, uLightB3);
-        premul += lt.rgb * lt.a * aw.w;
-        alphaSum += lt.a * aw.w;
-    }
-    if (alphaSum <= 0.0001) { return color; }
-    float3 src = premul / alphaSum;
-    return glassOverlayColor(color, src, clamp(alphaSum, 0.0, 1.0));
+    float3 src = lighting / max(alpha, 1e-4);
+    return glassOverlayColor(color, src, clamp(alpha, 0.0, 1.0));
 }
 
 half4 main(float2 fragCoord) {
@@ -245,8 +272,12 @@ half4 main(float2 fragCoord) {
     float reach = uCfg0.x + 2.0;
     float sd;
     float4 aw = float4(0.0);
+    float selfSd = 0.0;
+    float4 nearSide = float4(1e30);
+    float lightWs = 1.0;
+    float4 lightAw = float4(0.0);
     if (uMeltCount > 0.5 || uDropCount > 0.5) {
-        sd = glassMeltField(p, halfSize, reach, nrm, aw);
+        sd = glassMeltField(p, halfSize, reach, nrm, aw, selfSd, nearSide, lightWs, lightAw);
     } else {
         sd = glassSd(p, halfSize, reach, nrm);
     }
@@ -341,12 +372,10 @@ half4 main(float2 fragCoord) {
         glassMaterial = pow(glassMaterial, float4(look.colorPow));
     }
     glassMaterial.rgb = mix(clamp(glassMaterial.rgb, float3(0.0), float3(1.0)), look.glassColor, look.unshade);
-    glassMaterial.rgb = glassApplyLights(
-        glassMaterial.rgb, fragCoord, (uShapeRect.xy + uShapeRect.zw) * 0.5, ws, aw
-    );
+    glassMaterial.rgb = glassApplyLights(glassMaterial.rgb, p, lightWs, lightAw);
     float baseAlpha = clamp(look.alpha, 0.0, 1.0) * finalAlpha * coverage;
     if (uMeltCount > 0.5) {
-        glassMaterial.a *= glassMeltCover(p, halfSize, reach, baseAlpha);
+        glassMaterial.a *= glassMeltCover(p, reach, baseAlpha, selfSd, nearSide);
     }
     glassMaterial.a *= baseAlpha;
 

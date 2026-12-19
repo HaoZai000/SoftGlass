@@ -17,17 +17,26 @@ actual class GlassShaderProgram actual constructor(source: String) {
     private val builder = RuntimeShaderBuilder(RuntimeEffect.makeForShader(source))
     private val paint = Paint().apply { isAntiAlias = true }
 
-    actual fun setFloat(name: String, value: Float) = builder.uniform(name, value)
-    actual fun setFloat2(name: String, x: Float, y: Float) = builder.uniform(name, x, y)
-    actual fun setFloat3(name: String, x: Float, y: Float, z: Float) = builder.uniform(name, x, y, z)
-    actual fun setFloat4(name: String, x: Float, y: Float, z: Float, w: Float) =
-        builder.uniform(name, x, y, z, w)
-    actual fun setInt(name: String, value: Int) = builder.uniform(name, value)
-
+    // 面板尺寸 / 融球 uniform 每帧都会重灌：值未变时跳过 Skia 写参
+    private val uniforms = UniformCache()
+    actual fun setFloat(name: String, value: Float) {
+        if (uniforms.setFloat1(name, value)) builder.uniform(name, value)
+    }
+    actual fun setFloat2(name: String, x: Float, y: Float) {
+        if (uniforms.setFloat2(name, x, y)) builder.uniform(name, x, y)
+    }
+    actual fun setFloat3(name: String, x: Float, y: Float, z: Float) {
+        if (uniforms.setFloat3(name, x, y, z)) builder.uniform(name, x, y, z)
+    }
+    actual fun setFloat4(name: String, x: Float, y: Float, z: Float, w: Float) {
+        if (uniforms.setFloat4(name, x, y, z, w)) builder.uniform(name, x, y, z, w)
+    }
+    actual fun setInt(name: String, value: Int) {
+        if (uniforms.setInt1(name, value)) builder.uniform(name, value)
+    }
     actual fun setSampler(name: String, bitmap: ImageBitmap) {
         builder.child(name, bitmap.asSkiaBitmap().makeShader(sampling = SamplingMode.LINEAR))
     }
-
     actual fun draw(
         canvas: androidx.compose.ui.graphics.Canvas,
         width: Float,

@@ -59,9 +59,9 @@ data class GlassMeltConfig(
  * 融球组：组内任意两块柔光玻璃（`drawBackdrop` / `softGlass`）靠近到 [GlassMeltConfig.reach] 以内，
  * 轮廓、倒角、折射与高光会像两滴水一样融成一个身体，分开时再拉丝断开。
  *
- * **默认全局生效**：不在任何 [GlassMeltGroup] 里的玻璃也自动加入进程级共享注册表，任意控件靠近都会融球；
- * 组件不需要改任何调用方式。`GlassMeltGroup` 用来「圈定一组 + 换配置」，例如
- * `GlassMeltGroup(GlassMeltConfig(enabled = false)) { ... }` 关掉一棵子树的融球。
+ * 融球由组件显式开启（`drawBackdrop(melt = true)` / `softGlass(meltEnabled = true)`），
+ * 无材质或普通柔光控件保持关闭。开启后若不在任何 [GlassMeltGroup] 里，会加入进程级共享注册表；
+ * [GlassMeltGroup] 用来「圈定一组 + 换配置」，例如 `GlassMeltGroup(GlassMeltConfig(enabled = false)) { ... }` 关闭子树。
  * 相互重叠的玻璃（弹窗盖在面板上、按钮嵌在卡片里）不参与融合，只融真正「靠近 / 相邻」的。
  * 孤立的玻璃没有邻居时 shader / 外扩 padding 都走原路径，零额外开销。
  */
@@ -153,7 +153,6 @@ class GlassMeltNeighbor(
 internal object GlassMeltMath {
 
     fun clamp01(v: Float): Float = if (v < 0f) 0f else if (v > 1f) 1f else v
-
     fun smooth(edge0: Float, edge1: Float, v: Float): Float {
         val t = clamp01((v - edge0) / (edge1 - edge0))
         return t * t * (3f - 2f * t)
@@ -188,15 +187,18 @@ internal object GlassMeltMath {
 internal object GlassMeltClock {
     var geometryEpoch by mutableIntStateOf(0)
         private set
-
     private val listeners = ArrayList<() -> Unit>()
 
+    /** 监听器快照：只在增删监听器时重建，避免每次 geometry bump 都复制数组。 */
+    private var listenerSnapshot: Array<() -> Unit> = emptyArray()
     fun addGeometryListener(listener: () -> Unit) {
-        if (listeners.none { it === listener }) listeners.add(listener)
+        if (listeners.none { it === listener }) {
+            listeners.add(listener)
+            listenerSnapshot = listeners.toTypedArray()
+        }
     }
-
     fun removeGeometryListener(listener: () -> Unit) {
-        listeners.remove(listener)
+        if (listeners.remove(listener)) listenerSnapshot = listeners.toTypedArray()
     }
 
     /**
@@ -205,8 +207,8 @@ internal object GlassMeltClock {
      */
     fun bumpGeometry() {
         geometryEpoch++
-        if (listeners.isEmpty()) return
-        val snapshot = listeners.toTypedArray()
+        val snapshot = listenerSnapshot
+        if (snapshot.isEmpty()) return
         for (l in snapshot) l()
     }
 }
@@ -238,7 +240,6 @@ internal class GlassTransformTracker {
     private var rot = Float.NaN
     private var ox = Float.NaN
     private var oy = Float.NaN
-
     fun update(scope: GraphicsLayerScope): Boolean {
         val changed = scope.scaleX != sx || scope.scaleY != sy ||
             scope.translationX != tx || scope.translationY != ty ||
@@ -263,7 +264,6 @@ internal fun Modifier.glassMeltGeometryInvalidator(): Modifier = this then Glass
 private data object GlassMeltGeometryElement : ModifierNodeElement<GlassMeltGeometryNode>() {
     override fun create(): GlassMeltGeometryNode = GlassMeltGeometryNode()
     override fun update(node: GlassMeltGeometryNode) {}
-
     override fun InspectorInfo.inspectableProperties() {
         name = "glassMeltGeometryInvalidator"
     }
@@ -271,15 +271,12 @@ private data object GlassMeltGeometryElement : ModifierNodeElement<GlassMeltGeom
 
 private class GlassMeltGeometryNode : Modifier.Node(), DrawModifierNode {
     private val listener: () -> Unit = { invalidateDraw() }
-
     override fun onAttach() {
         GlassMeltClock.addGeometryListener(listener)
     }
-
     override fun onDetach() {
         GlassMeltClock.removeGeometryListener(listener)
     }
-
     override fun ContentDrawScope.draw() {
         drawContent()
     }
@@ -292,29 +289,23 @@ class GlassMeltRegistry internal constructor(internal val config: GlassMeltConfi
         /** 没有 [GlassMeltGroup] 时的全局默认注册表：任意柔光控件靠近都能融球。 */
         internal val shared: GlassMeltRegistry by lazy { GlassMeltRegistry(GlassMeltConfig()) }
     }
-
     internal val entries = ArrayList<GlassMeltEntry>()
 
     /** 有节点加入 / 离开 / 位置尺寸圆角变化时递增；融球节点通过读它订阅重绘。 */
     internal var version by mutableIntStateOf(0)
         private set
-
     private var nextId = 1L
     private var nextOrder = 1L
-
     internal fun newEntry(): GlassMeltEntry = GlassMeltEntry(this, nextId++, nextOrder++)
-
     internal fun attach(entry: GlassMeltEntry) {
         if (entry !in entries) {
             entries.add(entry)
             version++
         }
     }
-
     internal fun detach(entry: GlassMeltEntry) {
         if (entries.remove(entry)) version++
     }
-
     internal fun bump() {
         version++
     }
@@ -334,13 +325,11 @@ internal class GlassMeltEntry(
 
     /** 本节点按压高光状态：owner 与融球邻居的 shader 都会读取。 */
     var pressLight: GlassPressLightState? = null
-
     fun updateAppearance(value: GlassMeltAppearance?) {
         if (appearance == value) return
         appearance = value
         registry.bump()
     }
-
     fun updatePressLight(value: GlassPressLightState?) {
         if (pressLight === value) return
         pressLight = value
@@ -361,26 +350,174 @@ internal class GlassMeltEntry(
         radius = cornerRadius
         registry.bump()
     }
+    private var packedRadius = Float.NaN
+    private var packedWidth = Float.NaN
+    private var packedHeight = Float.NaN
+    private var packedGeometryCache: FloatArray? = null
+
+    /**
+     * 邻居 G2 几何（28 个 float）按尺寸 / 圆角记忆化。
+     * 面板动画期间尺寸圆角逐帧不变，邻居每帧重打包纯属重复分配与拷贝；
+     * 返回的数组只读共享，调用方不得修改。
+     */
+    fun packedGeometry(radiusPx: Float, width: Float, height: Float): FloatArray {
+        val cached = packedGeometryCache
+        if (cached != null &&
+            packedRadius == radiusPx && packedWidth == width && packedHeight == height
+        ) {
+            return cached
+        }
+        val geometry = packNeighborGeometry(radiusPx, width, height)
+        packedRadius = radiusPx
+        packedWidth = width
+        packedHeight = height
+        packedGeometryCache = geometry
+        return geometry
+    }
+
+    // ---- 每状态几何缓存：同一 (registry.version, geometryEpoch) 下所有邻居扫描共享 ----
+
+    private var chainVersion = Int.MIN_VALUE
+    private var chainCoordsRef: LayoutCoordinates? = null
+    private val chain = ArrayList<LayoutCoordinates>(12)
+
+    /**
+     * 自身到根的祖先链（index 0 是自身，末尾是根）。
+     *
+     * 树结构 / 挂载变化必然伴随 onPositioned → registry.version 递增，因此按
+     * (version, coordinates) 记忆化；同状态下各节点各次邻居扫描共用一份，与逐对走
+     * parentLayoutCoordinates 求最近公共祖先的结果逐项一致。
+     */
+    fun ancestorChain(version: Int): List<LayoutCoordinates>? {
+        val coords = coordinates ?: return null
+        if (!coords.isAttached) return null
+        if (chainVersion == version && chainCoordsRef === coords) return chain
+        chain.clear()
+        var node: LayoutCoordinates? = coords
+        while (node != null) {
+            chain.add(node)
+            node = node.parentLayoutCoordinates
+        }
+        chainVersion = version
+        chainCoordsRef = coords
+        return chain
+    }
+    private var mappedVersion = Int.MIN_VALUE
+    private var mappedEpoch = Int.MIN_VALUE
+    private var mappedCoordsRef: LayoutCoordinates? = null
+    private val mappedCommon = arrayOfNulls<LayoutCoordinates>(2)
+    private val mappedHx = FloatArray(2)
+    private val mappedHy = FloatArray(2)
+    private val mappedCx = FloatArray(2)
+    private val mappedCy = FloatArray(2)
+    private val mappedValid = BooleanArray(2)
+    private var mappedCursor = 0
+
+    /** [mappedCenterIn] 最近一次成功换算的结果；调用方在返回 true 后立即读取。 */
+    var mappedCenterX = 0f
+        private set
+    var mappedCenterY = 0f
+        private set
+
+    /**
+     * 本节点在 [common] 局部系里的布局中心（相对自身左上角偏移 [hx] / [hy]）。
+     *
+     * 只由 (version, epoch, 节点坐标对象, 公共祖先, 偏移) 决定：同一状态下不同邻居的
+     * 扫描会反复问同一对 (节点, 公共祖先)，这里最多记两个公共祖先，结果与逐次现算
+     * `common.localPositionOf(...)` 完全一致；换算抛异常时返回 false，调用方按原逻辑回退。
+     */
+    fun mappedCenterIn(
+        common: LayoutCoordinates,
+        hx: Float,
+        hy: Float,
+        version: Int,
+        epoch: Int,
+    ): Boolean {
+        val coords = coordinates ?: return false
+        if (!coords.isAttached) return false
+        if (mappedVersion != version || mappedEpoch != epoch || mappedCoordsRef !== coords) {
+            mappedVersion = version
+            mappedEpoch = epoch
+            mappedCoordsRef = coords
+            mappedValid[0] = false
+            mappedValid[1] = false
+        }
+        if (mappedValid[0] && mappedCommon[0] === common && mappedHx[0] == hx && mappedHy[0] == hy) {
+            mappedCenterX = mappedCx[0]
+            mappedCenterY = mappedCy[0]
+            return true
+        }
+        if (mappedValid[1] && mappedCommon[1] === common && mappedHx[1] == hx && mappedHy[1] == hy) {
+            mappedCenterX = mappedCx[1]
+            mappedCenterY = mappedCy[1]
+            return true
+        }
+        val center = try {
+            common.localPositionOf(coords, Offset(hx, hy))
+        } catch (_: Exception) {
+            return false
+        }
+        val slot = when {
+            !mappedValid[0] -> 0
+            !mappedValid[1] -> 1
+            else -> (mappedCursor++).and(1)
+        }
+        mappedValid[slot] = true
+        mappedCommon[slot] = common
+        mappedHx[slot] = hx
+        mappedHy[slot] = hy
+        mappedCx[slot] = center.x
+        mappedCy[slot] = center.y
+        mappedCenterX = center.x
+        mappedCenterY = center.y
+        return true
+    }
+    private var rectVersion = Int.MIN_VALUE
+    private var rectEpoch = Int.MIN_VALUE
+    private var rectCoordsRef: LayoutCoordinates? = null
+    private var rectRadiusCache = Float.NaN
+    private var rectWidthCache = -1
+    private var rectHeightCache = -1
+    private var rectCache: MeltRect? = null
+    private var rectCacheValid = false
 
     /**
      * 实时视觉 rect：读 `boundsInRoot()`（自带位移 / 缩放，供 shader 渲染与拖拽跟手）。
      * 融球判定用的布局中心由 `neighbors` 按双方公共祖先坐标逐对换算，避免把自身缩放算进去。
+     *
+     * 结果只由 (registry.version, geometryEpoch, 坐标对象, 圆角) 决定；绘制层、阴影层、
+     * 效果链同一状态里各取一次，命中时不再重复走 boundsInRoot 的变换链。
      */
     fun currentRect(): MeltRect? {
         val coords = coordinates ?: return null
         if (!coords.isAttached) return null
+        val version = registry.version
+        val epoch = GlassMeltClock.geometryEpoch
         val lw = coords.size.width.toFloat()
         val lh = coords.size.height.toFloat()
-        if (lw <= 1f || lh <= 1f) return null
+        if (rectCacheValid && rectVersion == version && rectEpoch == epoch &&
+            rectCoordsRef === coords && rectRadiusCache == radius &&
+            rectWidthCache == coords.size.width && rectHeightCache == coords.size.height
+        ) {
+            return rectCache
+        }
+        if (lw <= 1f || lh <= 1f) {
+            rectCacheValid = false
+            return null
+        }
         val b = try {
             coords.boundsInRoot()
         } catch (_: Exception) {
+            rectCacheValid = false
             return null
         }
-        if (b.width <= 1f || b.height <= 1f) return null
+        if (b.width <= 1f || b.height <= 1f) {
+            rectCacheValid = false
+            return null
+        }
         val sx = (b.width / lw).coerceAtLeast(0.01f)
         val sy = (b.height / lh).coerceAtLeast(0.01f)
-        return MeltRect(
+        val rect = MeltRect(
             cx = b.center.x,
             cy = b.center.y,
             hx = b.width * 0.5f,
@@ -392,6 +529,15 @@ internal class GlassMeltEntry(
             localHx = lw * 0.5f,
             localHy = lh * 0.5f,
         )
+        rectVersion = version
+        rectEpoch = epoch
+        rectCoordsRef = coords
+        rectRadiusCache = radius
+        rectWidthCache = coords.size.width
+        rectHeightCache = coords.size.height
+        rectCache = rect
+        rectCacheValid = true
+        return rect
     }
 }
 
@@ -417,37 +563,20 @@ private fun mappedLayoutRect(
     }
 }
 
-/** 两个 LayoutCoordinates 的最近公共祖先（按布局节点层级对齐后上行）。 */
-private fun findCommonAncestor(a: LayoutCoordinates, b: LayoutCoordinates): LayoutCoordinates? {
-    var depthA = 0
-    var node: LayoutCoordinates? = a
-    while (node != null) {
-        depthA++
-        node = node.parentLayoutCoordinates
+/** 两条祖先链（0 是自身，末尾是根）从根往下对齐后取最深的公共节点，与逐对走链一致。 */
+private fun commonAncestorFromChains(
+    a: List<LayoutCoordinates>,
+    b: List<LayoutCoordinates>,
+): LayoutCoordinates? {
+    var i = a.size - 1
+    var j = b.size - 1
+    var common: LayoutCoordinates? = null
+    while (i >= 0 && j >= 0 && a[i] === b[j]) {
+        common = a[i]
+        i--
+        j--
     }
-    var depthB = 0
-    node = b
-    while (node != null) {
-        depthB++
-        node = node.parentLayoutCoordinates
-    }
-    var pa: LayoutCoordinates? = a
-    var pb: LayoutCoordinates? = b
-    var diff = depthA - depthB
-    while (diff > 0 && pa != null) {
-        pa = pa.parentLayoutCoordinates
-        diff--
-    }
-    while (diff < 0 && pb != null) {
-        pb = pb.parentLayoutCoordinates
-        diff++
-    }
-    while (pa != null && pb != null) {
-        if (pa === pb) return pa
-        pa = pa.parentLayoutCoordinates
-        pb = pb.parentLayoutCoordinates
-    }
-    return null
+    return common
 }
 
 /**
@@ -461,9 +590,7 @@ class GlassMeltBinding internal constructor(internal val entry: GlassMeltEntry) 
     internal val registry: GlassMeltRegistry get() = entry.registry
     internal val order: Long get() = entry.order
     internal val id: Long get() = entry.id
-
     internal fun attach() = registry.attach(entry)
-
     internal fun detach() = registry.detach(entry)
 
     /**
@@ -472,77 +599,195 @@ class GlassMeltBinding internal constructor(internal val entry: GlassMeltEntry) 
      * 会读 `registry.version`：调用方在 observeReads / draw 里读它，邻居一动就自动重算重绘。
      */
     internal fun neighbors(selfRect: MeltRect, density: Float): List<GlassMeltNeighbor> {
-        registry.version // 订阅：任何节点移动 / 加入 / 离开都要重算
-        GlassMeltClock.geometryEpoch // 订阅：任何图层变换（按压拉伸 / 拖拽）也要重算
         val config = registry.config
         if (!config.enabled) return emptyList()
         val reach = config.reach.value * density
         if (reach <= 0f) return emptyList()
         val maxNeighbors = config.maxNeighbors.coerceIn(0, 4)
         if (maxNeighbors == 0) return emptyList()
+        val version = registry.version // 订阅：任何节点移动 / 加入 / 离开都要重算
+        val epoch = GlassMeltClock.geometryEpoch // 订阅：任何图层变换（按压拉伸 / 拖拽）也要重算
 
-        val found = ArrayList<NeighborCandidate>(4)
+        // 同一状态下绘制层 / 阴影层 / 效果链会各调一次：按状态与自身几何缓存一份结果，
+        // 命中时直接返回上一次的只读列表（调用方不得修改）。
+        if (cachedNeighborsVersion == version && cachedNeighborsEpoch == epoch &&
+            cachedNeighborsDensity == density &&
+            cachedSelfCx == selfRect.cx && cachedSelfCy == selfRect.cy &&
+            cachedSelfHx == selfRect.hx && cachedSelfHy == selfRect.hy &&
+            cachedSelfRadius == selfRect.radius && cachedSelfOrder == selfRect.order &&
+            cachedSelfSx == selfRect.sx && cachedSelfSy == selfRect.sy &&
+            cachedSelfLocalHx == selfRect.localHx && cachedSelfLocalHy == selfRect.localHy
+        ) {
+            return cachedNeighbors
+        }
+
+        // 只维护有序的最近 maxNeighbors 个候选：按 gap 升序、相等时保持注册表遍历顺序
+        // （与原先 found.sortBy 的稳定排序结果一致），不再分配候选对象 / ArrayList / 排序闭包。
+        var foundCount = 0
+        val entries = registry.entries
         val selfCoords = entry.coordinates
-        for (other in registry.entries) {
+        val selfChain = if (selfCoords != null && selfCoords.isAttached) {
+            entry.ancestorChain(version)
+        } else null
+        var entryIndex = 0
+        while (entryIndex < entries.size) {
+            val other = entries[entryIndex++]
             if (other === entry || other.registry !== registry) continue
-            val rect = other.currentRect() ?: continue
+
+            // 快速路径：只定位布局系中心来算间隙，不读 boundsInRoot；绝大多数远离的邻居
+            // 在候选筛选阶段就被排除，没必要为它们构造视觉 rect（boundsInRoot 会走整条变换链）。
+            var rect: MeltRect? = null
+            var gap = Float.NaN
+            var layoutMapped = false
             val otherCoords = other.coordinates
-            var selfLayout = selfRect
-            var otherLayout = rect
-            if (selfCoords != null && otherCoords != null &&
-                selfCoords.isAttached && otherCoords.isAttached
-            ) {
-                val common = findCommonAncestor(selfCoords, otherCoords)
-                val a = common?.let { mappedLayoutRect(entry, selfRect, it) }
-                val b = common?.let { mappedLayoutRect(other, rect, it) }
-                if (a != null && b != null) {
-                    selfLayout = a
-                    otherLayout = b
+            if (selfChain != null && otherCoords != null && otherCoords.isAttached) {
+                val lw = otherCoords.size.width.toFloat()
+                val lh = otherCoords.size.height.toFloat()
+                if (lw <= 1f || lh <= 1f) continue
+                val otherChain = other.ancestorChain(version)
+                val common = if (otherChain != null) {
+                    commonAncestorFromChains(selfChain, otherChain)
+                } else null
+                if (common != null) {
+                    // 布局中心换算按 (状态, 节点, 公共祖先) 记忆化：同状态下所有邻居扫描共用，
+                    // 不再每对都走一次 localPositionOf。
+                    if (entry.mappedCenterIn(common, selfRect.localHx, selfRect.localHy, version, epoch)) {
+                        val selfCx = entry.mappedCenterX
+                        val selfCy = entry.mappedCenterY
+                        if (other.mappedCenterIn(common, lw * 0.5f, lh * 0.5f, version, epoch)) {
+                            val otherCx = other.mappedCenterX
+                            val otherCy = other.mappedCenterY
+                            val selfHx = selfRect.localHx
+                            val selfHy = selfRect.localHy
+                            val otherHx = lw * 0.5f
+                            val otherHy = lh * 0.5f
+                            gap = max(
+                                abs(otherCx - selfCx) - selfHx - otherHx,
+                                abs(otherCy - selfCy) - selfHy - otherHy,
+                            )
+                            // 层叠关系不融：一个完全包住另一个（按钮嵌在卡片 / 搜索框里、
+                            // 不可见的录制副本与本体同位）、或几乎整个叠在一起（弹窗盖面板）。
+                            // 两块并排的玻璃被按住拉近时只是部分相交，仍按负间隙融合。
+                            if (gap < 0f && (
+                                    isNestedValues(
+                                        selfCx, selfCy, selfHx, selfHy,
+                                        otherCx, otherCy, otherHx, otherHy,
+                                    ) ||
+                                        isNestedValues(
+                                            otherCx, otherCy, otherHx, otherHy,
+                                            selfCx, selfCy, selfHx, selfHy,
+                                        ) ||
+                                        containmentRatioValues(
+                                            selfCx, selfCy, selfHx, selfHy,
+                                            otherCx, otherCy, otherHx, otherHy,
+                                        ) > 0.85f
+                                    )
+                            ) continue
+                            layoutMapped = true
+                        }
+                    }
                 }
             }
-            val gap = GlassMeltMath.gap(selfLayout, otherLayout)
-            // 层叠关系不融：一个完全包住另一个（按钮嵌在卡片 / 搜索框里、不可见的录制副本与本体同位）、
-            // 或几乎整个叠在一起（弹窗盖面板）。两块并排的玻璃被按住拉近时只是部分相交，
-            // 仍然按负间隙融合（gap < reach）。
-            if (gap < 0f && (isNested(selfLayout, otherLayout) || isNested(otherLayout, selfLayout) ||
-                    containmentRatio(selfLayout, otherLayout) > 0.85f)
-            ) continue
+            if (!layoutMapped) {
+                rect = other.currentRect() ?: continue
+                val selfLayout = selfRect
+                val otherLayout = rect
+                gap = GlassMeltMath.gap(selfLayout, otherLayout)
+                if (gap < 0f && (isNested(selfLayout, otherLayout) || isNested(otherLayout, selfLayout) ||
+                        containmentRatio(selfLayout, otherLayout) > 0.85f)
+                ) continue
+            }
             val soft = GlassMeltMath.softness(gap, reach)
             if (soft > 0.05f) {
-                found.add(NeighborCandidate(other, rect, gap, soft))
+                val candidateRect = rect ?: (other.currentRect() ?: continue)
+                var pos = 0
+                while (pos < foundCount && candGaps[pos].compareTo(gap) <= 0) pos++
+                if (pos < maxNeighbors) {
+                    val newCount = if (foundCount < maxNeighbors) foundCount + 1 else foundCount
+                    var j = newCount - 1
+                    while (j > pos) {
+                        candEntries[j] = candEntries[j - 1]
+                        candRects[j] = candRects[j - 1]
+                        candGaps[j] = candGaps[j - 1]
+                        candSofts[j] = candSofts[j - 1]
+                        j--
+                    }
+                    candEntries[pos] = other
+                    candRects[pos] = candidateRect
+                    candGaps[pos] = gap
+                    candSofts[pos] = soft
+                    foundCount = newCount
+                }
             }
         }
-        found.sortBy { it.gap }
-        val count = min(found.size, maxNeighbors)
-        val out = ArrayList<GlassMeltNeighbor>(count)
-        val selfDistScale = 0.5f * (selfRect.sx + selfRect.sy)
-        for (i in 0 until count) {
-            val c = found[i]
-            // 软度在布局系按 reach 算，shader 的并集场在 root 视觉系里跑：乘两节点共用的视觉缩放
-            // （取双方均值保证两块玻璃算出同一个并集场，桥面分界不露缝）。
-            val pairScale = 0.5f * (selfDistScale + 0.5f * (c.rect.sx + c.rect.sy))
-            out.add(
-                GlassMeltNeighbor(
-                    // 中心偏移是 root px，shader 里先乘自身缩放换算到自身局部系再参与并集
-                    centerX = c.rect.cx - selfRect.cx,
-                    centerY = c.rect.cy - selfRect.cy,
-                    // 局部布局半宽高：G2 场在邻居自己的未缩放局部系里求值，再按缩放映射
-                    halfWidth = c.rect.localHx,
-                    halfHeight = c.rect.localHy,
-                    cornerRadius = c.rect.radius,
-                    softness = c.soft * pairScale,
-                    above = c.rect.order > selfRect.order,
-                    scaleX = c.rect.sx,
-                    scaleY = c.rect.sy,
-                    distScale = 0.5f * (c.rect.sx + c.rect.sy),
-                    geometry = packNeighborGeometry(c.rect.radius, c.rect.localHx * 2f, c.rect.localHy * 2f),
-                    appearance = c.entry.appearance,
-                    pressLight = c.entry.pressLight?.snapshot(),
-                ),
-            )
+        if (foundCount == 0) {
+            cachedNeighbors = emptyList()
+        } else {
+            val out = ArrayList<GlassMeltNeighbor>(foundCount)
+            val selfDistScale = 0.5f * (selfRect.sx + selfRect.sy)
+            for (i in 0 until foundCount) {
+                val cEntry = candEntries[i]!!
+                val cRect = candRects[i]!!
+                // 软度在布局系按 reach 算，shader 的并集场在 root 视觉系里跑：乘两节点共用的视觉缩放
+                // （取双方均值保证两块玻璃算出同一个并集场，桥面分界不露缝）。
+                val pairScale = 0.5f * (selfDistScale + 0.5f * (cRect.sx + cRect.sy))
+                out.add(
+                    GlassMeltNeighbor(
+                        // 中心偏移是 root px，shader 里先乘自身缩放换算到自身局部系再参与并集
+                        centerX = cRect.cx - selfRect.cx,
+                        centerY = cRect.cy - selfRect.cy,
+                        // 局部布局半宽高：G2 场在邻居自己的未缩放局部系里求值，再按缩放映射
+                        halfWidth = cRect.localHx,
+                        halfHeight = cRect.localHy,
+                        cornerRadius = cRect.radius,
+                        softness = candSofts[i] * pairScale,
+                        above = cRect.order > selfRect.order,
+                        scaleX = cRect.sx,
+                        scaleY = cRect.sy,
+                        distScale = 0.5f * (cRect.sx + cRect.sy),
+                        geometry = cEntry.packedGeometry(cRect.radius, cRect.localHx * 2f, cRect.localHy * 2f),
+                        appearance = cEntry.appearance,
+                        pressLight = cEntry.pressLight?.snapshot(),
+                    ),
+                )
+            }
+            cachedNeighbors = out
         }
-        return out
+        cachedNeighborsVersion = version
+        cachedNeighborsEpoch = epoch
+        cachedNeighborsDensity = density
+        cachedSelfCx = selfRect.cx
+        cachedSelfCy = selfRect.cy
+        cachedSelfHx = selfRect.hx
+        cachedSelfHy = selfRect.hy
+        cachedSelfRadius = selfRect.radius
+        cachedSelfOrder = selfRect.order
+        cachedSelfSx = selfRect.sx
+        cachedSelfSy = selfRect.sy
+        cachedSelfLocalHx = selfRect.localHx
+        cachedSelfLocalHy = selfRect.localHy
+        return cachedNeighbors
     }
+    private val candEntries = arrayOfNulls<GlassMeltEntry>(4)
+    private val candRects = arrayOfNulls<MeltRect>(4)
+    private val candGaps = FloatArray(4)
+    private val candSofts = FloatArray(4)
+
+    // neighbors() 结果缓存键：状态（version / epoch）+ 自身几何 + density
+    private var cachedNeighborsVersion = Int.MIN_VALUE
+    private var cachedNeighborsEpoch = Int.MIN_VALUE
+    private var cachedNeighborsDensity = Float.NaN
+    private var cachedSelfCx = Float.NaN
+    private var cachedSelfCy = Float.NaN
+    private var cachedSelfHx = Float.NaN
+    private var cachedSelfHy = Float.NaN
+    private var cachedSelfRadius = Float.NaN
+    private var cachedSelfOrder = Long.MIN_VALUE
+    private var cachedSelfSx = Float.NaN
+    private var cachedSelfSy = Float.NaN
+    private var cachedSelfLocalHx = Float.NaN
+    private var cachedSelfLocalHy = Float.NaN
+    private var cachedNeighbors: List<GlassMeltNeighbor> = emptyList()
 
     /** 阴影用：邻居在节点本地坐标（左上角为原点，未缩放布局 px）里的圆角矩形。 */
     internal fun neighborBoxesLocal(width: Float, height: Float, density: Float): List<NeighborBox> {
@@ -552,44 +797,71 @@ class GlassMeltBinding internal constructor(internal val entry: GlassMeltEntry) 
         // root 偏移 / 自身缩放 → 节点本地 px；邻居自己的缩放也要乘回它的视觉尺寸
         val invSx = 1f / rect.sx
         val invSy = 1f / rect.sy
-        return list.map { n ->
+        val boxes = ArrayList<NeighborBox>(list.size)
+        for (i in 0 until list.size) {
+            val n = list[i]
             val cx = width * 0.5f + n.centerX * invSx
             val cy = height * 0.5f + n.centerY * invSy
             val hx = n.halfWidth * n.scaleX * invSx
             val hy = n.halfHeight * n.scaleY * invSy
-            NeighborBox(
-                left = cx - hx,
-                top = cy - hy,
-                right = cx + hx,
-                bottom = cy + hy,
-                radius = n.cornerRadius * ((n.scaleX * invSx + n.scaleY * invSy) * 0.5f),
+            boxes.add(
+                NeighborBox(
+                    left = cx - hx,
+                    top = cy - hy,
+                    right = cx + hx,
+                    bottom = cy + hy,
+                    radius = n.cornerRadius * ((n.scaleX * invSx + n.scaleY * invSy) * 0.5f),
+                ),
             )
         }
+        return boxes
     }
 
-    private class NeighborCandidate(
-        val entry: GlassMeltEntry,
-        val rect: MeltRect,
-        val gap: Float,
-        val soft: Float,
-    )
 }
 
 /** [inner] 是否完全落在 [outer] 里（留 1px 容差）：嵌套的玻璃层不是相邻控件，不参与融球。 */
-private fun isNested(inner: MeltRect, outer: MeltRect): Boolean =
-    inner.layoutCx - inner.localHx >= outer.layoutCx - outer.localHx - 1f &&
-        inner.layoutCx + inner.localHx <= outer.layoutCx + outer.localHx + 1f &&
-        inner.layoutCy - inner.localHy >= outer.layoutCy - outer.localHy - 1f &&
-        inner.layoutCy + inner.localHy <= outer.layoutCy + outer.localHy + 1f
+private fun isNested(inner: MeltRect, outer: MeltRect): Boolean = isNestedValues(
+    inner.layoutCx, inner.layoutCy, inner.localHx, inner.localHy,
+    outer.layoutCx, outer.layoutCy, outer.localHx, outer.localHy,
+)
+
+private fun isNestedValues(
+    innerCx: Float,
+    innerCy: Float,
+    innerHx: Float,
+    innerHy: Float,
+    outerCx: Float,
+    outerCy: Float,
+    outerHx: Float,
+    outerHy: Float,
+): Boolean =
+    innerCx - innerHx >= outerCx - outerHx - 1f &&
+        innerCx + innerHx <= outerCx + outerHx + 1f &&
+        innerCy - innerHy >= outerCy - outerHy - 1f &&
+        innerCy + innerHy <= outerCy + outerHy + 1f
 
 /** 交集面积 / 较小矩形面积：接近 1 表示一个几乎完全叠在另一个里。 */
-private fun containmentRatio(a: MeltRect, b: MeltRect): Float {
-    val ox = (min(a.layoutCx + a.localHx, b.layoutCx + b.localHx) -
-        max(a.layoutCx - a.localHx, b.layoutCx - b.localHx)).coerceAtLeast(0f)
-    val oy = (min(a.layoutCy + a.localHy, b.layoutCy + b.localHy) -
-        max(a.layoutCy - a.localHy, b.layoutCy - b.localHy)).coerceAtLeast(0f)
-    val areaA = 4f * a.localHx * a.localHy
-    val areaB = 4f * b.localHx * b.localHy
+private fun containmentRatio(a: MeltRect, b: MeltRect): Float = containmentRatioValues(
+    a.layoutCx, a.layoutCy, a.localHx, a.localHy,
+    b.layoutCx, b.layoutCy, b.localHx, b.localHy,
+)
+
+private fun containmentRatioValues(
+    aCx: Float,
+    aCy: Float,
+    aHx: Float,
+    aHy: Float,
+    bCx: Float,
+    bCy: Float,
+    bHx: Float,
+    bHy: Float,
+): Float {
+    val ox = (min(aCx + aHx, bCx + bHx) -
+        max(aCx - aHx, bCx - bHx)).coerceAtLeast(0f)
+    val oy = (min(aCy + aHy, bCy + bHy) -
+        max(aCy - aHy, bCy - bHy)).coerceAtLeast(0f)
+    val areaA = 4f * aHx * aHy
+    val areaB = 4f * bHx * bHy
     val minArea = min(areaA, areaB)
     if (minArea <= 1e-3f) return 0f
     return ox * oy / minArea

@@ -150,8 +150,12 @@ half4 main(float2 fragCoord) {
     float2 nrm;
     float reach = uEdgePx + 2.0;
     float sd;
+    float selfSd = 0.0;
+    float4 nearSide = float4(1e30);
+    float lightWs = 0.0;
+    float4 lightAw = float4(0.0);
     if (uMeltCount > 0.5 || uDropCount > 0.5) {
-        float4 aw; sd = glassMeltField(p, halfSize, reach, nrm, aw);
+        float4 aw; sd = glassMeltField(p, halfSize, reach, nrm, aw, selfSd, nearSide, lightWs, lightAw);
     } else {
         sd = glassSd(p, halfSize, reach, nrm);
     }
@@ -236,7 +240,7 @@ half4 main(float2 fragCoord) {
     glassMaterial.rgb = mix(clamp(glassMaterial.rgb, float3(0.0), float3(1.0)), uGlassColor.rgb, uUnshade);
     float baseAlpha = uAlpha * finalAlpha;
     if (uMeltCount > 0.5) {
-        glassMaterial.a *= glassMeltCover(p, halfSize, reach, baseAlpha);
+        glassMaterial.a *= glassMeltCover(p, reach, baseAlpha, selfSd, nearSide);
     }
     glassMaterial.a *= baseAlpha;
 

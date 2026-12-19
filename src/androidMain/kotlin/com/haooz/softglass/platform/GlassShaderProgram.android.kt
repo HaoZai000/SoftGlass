@@ -28,13 +28,23 @@ actual class GlassShaderProgram actual constructor(source: String) {
     private val lightenXfermode = PorterDuffXfermode(PorterDuff.Mode.LIGHTEN)
     private var appliedBlend: GlassBlend? = null
 
-    actual fun setFloat(name: String, value: Float) = shader.setFloatUniform(name, value)
-    actual fun setFloat2(name: String, x: Float, y: Float) = shader.setFloatUniform(name, x, y)
-    actual fun setFloat3(name: String, x: Float, y: Float, z: Float) = shader.setFloatUniform(name, x, y, z)
-    actual fun setFloat4(name: String, x: Float, y: Float, z: Float, w: Float) =
-        shader.setFloatUniform(name, x, y, z, w)
-    actual fun setInt(name: String, value: Int) = shader.setIntUniform(name, value)
-
+    // 面板尺寸 / 融球 uniform 每帧都会重灌：值未变时跳过 RuntimeShader 写参
+    private val uniforms = UniformCache()
+    actual fun setFloat(name: String, value: Float) {
+        if (uniforms.setFloat1(name, value)) shader.setFloatUniform(name, value)
+    }
+    actual fun setFloat2(name: String, x: Float, y: Float) {
+        if (uniforms.setFloat2(name, x, y)) shader.setFloatUniform(name, x, y)
+    }
+    actual fun setFloat3(name: String, x: Float, y: Float, z: Float) {
+        if (uniforms.setFloat3(name, x, y, z)) shader.setFloatUniform(name, x, y, z)
+    }
+    actual fun setFloat4(name: String, x: Float, y: Float, z: Float, w: Float) {
+        if (uniforms.setFloat4(name, x, y, z, w)) shader.setFloatUniform(name, x, y, z, w)
+    }
+    actual fun setInt(name: String, value: Int) {
+        if (uniforms.setInt1(name, value)) shader.setIntUniform(name, value)
+    }
     actual fun setSampler(name: String, bitmap: ImageBitmap) {
         val bitmapShader = BitmapShader(
             bitmap.asAndroidBitmap(),
@@ -43,7 +53,6 @@ actual class GlassShaderProgram actual constructor(source: String) {
         ).apply { setFilterMode(BitmapShader.FILTER_MODE_LINEAR) }
         shader.setInputShader(name, bitmapShader)
     }
-
     actual fun draw(
         canvas: androidx.compose.ui.graphics.Canvas,
         width: Float,

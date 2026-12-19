@@ -98,10 +98,16 @@ class GlassPressLightState {
         private set
     internal var noise = 0.08f
         private set
-
+    private var cachedSnapshot: GlassPressLightSnapshot? = null
+    private var snapshotDirty = true
     internal fun snapshot(): GlassPressLightSnapshot? {
         if (!active || intensity <= 0.002f || radius <= 0.001f) return null
-        return GlassPressLightSnapshot(x, y, radius, intensity, ambient, diffuse, heightRatio, noise)
+        // 每帧每个邻居都会读同一份快照：字段只由 update 改写，缓存到下次变化再重建。
+        if (snapshotDirty) {
+            cachedSnapshot = GlassPressLightSnapshot(x, y, radius, intensity, ambient, diffuse, heightRatio, noise)
+            snapshotDirty = false
+        }
+        return cachedSnapshot
     }
 
     /** 由高光动画状态驱动；只有真正变化时才通知融球节点重建。 */
@@ -131,8 +137,8 @@ class GlassPressLightState {
         this.diffuse = diffuse
         this.heightRatio = heightRatio
         this.noise = noise
+        snapshotDirty = true
         com.haooz.softglass.melt.GlassMeltClock.bumpGeometry()
     }
-
     fun clear() = update(false, 0f, 0f, 500f, 0f)
 }
