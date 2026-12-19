@@ -1,9 +1,7 @@
 package com.haooz.softglass.backdrop.shadow
 
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Color
@@ -27,7 +25,7 @@ import androidx.compose.ui.unit.dp
 import com.haooz.softglass.glass.GLASS_MELT
 import com.haooz.softglass.glass.GLASS_SDF
 import com.haooz.softglass.glass.GlassMeltUniforms
-import com.haooz.softglass.glass.applyMeltUniforms
+import com.haooz.softglass.glass.applyMeltGeometryUniforms
 import com.haooz.softglass.internal.blur
 import com.haooz.softglass.melt.GlassBudState
 import com.haooz.softglass.melt.GlassMeltBinding
@@ -38,6 +36,9 @@ import com.haooz.softglass.platform.GlassRuntimeShader
 import com.haooz.softglass.platform.GlassShaderRegistry
 import com.haooz.softglass.platform.asComposeShader
 import com.haooz.softglass.platform.isRuntimeShaderSupported
+import androidx.compose.foundation.shape.CornerSize
+import com.haooz.softglass.shape.ContinuousRoundedRectangle
+import kotlin.math.min
 
 /**
  * 融球感知的玻璃投影入口。
@@ -57,6 +58,9 @@ fun Modifier.glassMeltShadow(
 /**
  * 声明式玻璃投影：阴影形状默认跟随玻璃，也可单独传入旧投影使用的形状。
  * 绘制位置与原来的 `drawBehind` 相同，因此不改变控件的缩放、透明度与动画时序。
+ *
+ * [additionalShadow] 用于与主体共享同一个融球遮罩的附加投影（例如搜索框右侧水滴）；
+ * 它必须和主体投影绘制在同一层里，避免重复 `saveLayer` 以及附加影子被固定 padding 裁切。
  */
 fun Modifier.glassShadow(
     binding: GlassMeltBinding?,
@@ -66,37 +70,70 @@ fun Modifier.glassShadow(
     color: Color,
     offset: DpOffset = DpOffset.Zero,
     inset: Dp = 0.dp,
-    cornerRadius: Dp? = null,
     spread: Dp = 0.dp,
     scaleX: (Size) -> Float = { 1f },
     scaleY: (Size) -> Float = { 1f },
     padding: Dp = 32.dp,
     bud: GlassBudState? = null,
+    additionalShadow: (DrawScope.() -> Unit)? = null,
 ): Modifier {
-    val roundedShape = cornerRadius?.let { radius -> { InsetRoundedRectShape(inset, radius) } }
-    val outlineShape = shadowShape ?: roundedShape ?: glassShape
+    val outlineShape = shadowShape ?: glassShape
     return glassMeltShadow(binding, glassShape, padding, bud) {
-        val outline = outlineShape().createOutline(size, layoutDirection, this)
+        val insetPx = inset.toPx()
+        val shadowSize = Size(
+            (size.width - insetPx * 2f).coerceAtLeast(0f),
+            (size.height - insetPx * 2f).coerceAtLeast(0f),
+        )
+        val shape = outlineShape()
+        val outline = shape.createOutline(shadowSize, layoutDirection, this)
         val paint = Paint().apply {
             this.color = color
             blur(radius.toPx())
         }
         val spreadPx = spread.toPx()
+        val expandedOutline = shape.g2ExpandedOutline(shadowSize, spreadPx, this)
         val pad = padding.toPx()
         val canvas = drawContext.canvas
         canvas.saveLayer(Rect(-pad, -pad, size.width + pad, size.height + pad), Paint())
         scale(scaleX(size), scaleY(size), pivot = center) {
-            translate(offset.x.toPx(), offset.y.toPx()) {
-                drawShadowOutline(outline, spreadPx, paint)
+            translate(offset.x.toPx() + insetPx, offset.y.toPx() + insetPx) {
+                if (expandedOutline != null) {
+                    translate(-spreadPx, -spreadPx) {
+                        canvas.drawOutline(expandedOutline, paint)
+                    }
+                } else {
+                    drawShadowOutline(outline, spreadPx, paint)
+                }
             }
             // 与底栏 ShadowNode 一致：模糊完整轮廓后清掉原始轮廓内部。
-            canvas.drawOutline(outline, glassShadowClearPaint)
+            translate(insetPx, insetPx) {
+                canvas.drawOutline(outline, glassShadowClearPaint)
+            }
         }
         canvas.restore()
+        additionalShadow?.invoke(this)
     }
 }
 
 private val glassShadowClearPaint = Paint().apply { blendMode = BlendMode.Clear }
+
+/** G2 轮廓按真实圆角半径外扩后仍由 Continuity 重新生成，避免退化为标准圆角。 */
+private fun Shape.g2ExpandedOutline(size: Size, spread: Float, density: Density): Outline? {
+    if (spread <= 0f || this !is ContinuousRoundedRectangle) return null
+    val expandedSize = Size(size.width + spread * 2f, size.height + spread * 2f)
+    val maxRadius = min(expandedSize.width, expandedSize.height) * 0.5f
+    fun CornerSize.expanded(axisSize: Size): CornerSize {
+        val radius = toPx(axisSize, density).coerceIn(0f, min(axisSize.width, axisSize.height) * 0.5f)
+        return CornerSize((radius + spread).coerceAtMost(maxRadius))
+    }
+    return ContinuousRoundedRectangle(
+        topStart = topStart.expanded(size),
+        topEnd = topEnd.expanded(size),
+        bottomEnd = bottomEnd.expanded(size),
+        bottomStart = bottomStart.expanded(size),
+        continuity = continuity,
+    ).createOutline(expandedSize, LayoutDirection.Ltr, density)
+}
 
 /** 外扩用于恢复出现动画的扩散感；圆角与矩形都在原轮廓基础上同步扩。 */
 private fun DrawScope.drawShadowOutline(outline: Outline, spread: Float, paint: Paint) {
@@ -132,24 +169,6 @@ private fun DrawScope.drawShadowOutline(outline: Outline, spread: Float, paint: 
         }
 
         is Outline.Generic -> drawContext.canvas.drawOutline(outline, paint)
-    }
-}
-
-private data class InsetRoundedRectShape(
-    val inset: Dp,
-    val radius: Dp,
-) : Shape {
-    override fun createOutline(
-        size: Size,
-        layoutDirection: LayoutDirection,
-        density: Density,
-    ): Outline {
-        val pad = with(density) { inset.toPx() }
-        val left = pad.coerceAtMost(size.width * 0.5f)
-        val top = pad.coerceAtMost(size.height * 0.5f)
-        val rect = Rect(left, top, (size.width - left).coerceAtLeast(left), (size.height - top).coerceAtLeast(top))
-        val r = with(density) { radius.toPx() }.coerceIn(0f, minOf(rect.width, rect.height) * 0.5f)
-        return Outline.Rounded(RoundRect(rect, CornerRadius(r, r)))
     }
 }
 
@@ -254,7 +273,7 @@ private class GlassMeltShadowNode(
             "$GLASS_MELT_SHADOW_KEY#$token",
             GLASS_MELT_SHADOW_SHADER,
         ).also { maskShader = it }
-        shader.applyMeltUniforms(frame, bleedPx = 0f)
+        shader.applyMeltGeometryUniforms(frame)
         val radius = glassShape().meltCornerRadiusPx(
             Size(glassWidth, glassHeight),
             Density(density),
@@ -270,28 +289,96 @@ private class GlassMeltShadowNode(
     }
 }
 
-private const val GLASS_MELT_SHADOW_KEY = "softglass.glass-melt-shadow.v1"
+private const val GLASS_MELT_SHADOW_KEY = "softglass.glass-melt-shadow.v2"
 
 private val GLASS_MELT_SHADOW_SHADER = GLASS_SDF + GLASS_MELT + """
 uniform float4 uShadowRect;
 uniform float uShadowReach;
 uniform float uShadowFeather;
 
+float glassShadowDropSd(float2 p, float4 drop, float4 radii) {
+    float2 r = max(radii.xy, float2(1e-3));
+    float2 q = p - drop.xy;
+    return (length(q / r) - 1.0) * min(r.x, r.y);
+}
+
+float glassShadowSelfSd(float2 p, float2 halfSize, float reach) {
+    float2 ignored;
+    float sd = glassSd(p, halfSize, reach, ignored);
+    if (uDropCount > 0.5) sd = glassMelt(glassShadowDropSd(p, uDrop0, uDropR0), sd, max(uDrop0.w, 1e-3));
+    if (uDropCount > 1.5) sd = glassMelt(glassShadowDropSd(p, uDrop1, uDropR1), sd, max(uDrop1.w, 1e-3));
+    if (uDropCount > 2.5) sd = glassMelt(glassShadowDropSd(p, uDrop2, uDropR2), sd, max(uDrop2.w, 1e-3));
+    if (uDropCount > 3.5) sd = glassMelt(glassShadowDropSd(p, uDrop3, uDropR3), sd, max(uDrop3.w, 1e-3));
+    return sd;
+}
+
+float glassShadowNeighborSd(float2 P, float4 box, float4 xf,
+        float4 ga, float4 gb, float4 gc, float4 gd, float4 ge, float4 gf, float4 gg,
+        float reach) {
+    float2 S = max(abs(xf.xy), float2(1e-3));
+    float D = max(xf.z, 1e-3);
+    float2 q = (P - box.xy) / S;
+    float2 ignored;
+    float sd = glassG2Sd(q, box.zw, reach / D,
+        ga.xy,
+        float4(ga.zw, gb.xy),
+        float4(gb.zw, gc.xy),
+        float4(gc.zw, gd.xy),
+        float4(gd.zw, ge.xy),
+        ge.z, ge.w, gg, gf.zw, gf.x, gf.y,
+        ignored);
+    return sd * D;
+}
+
+// 投影只需要并集标量距离；不求梯度、材质归属、灯光权重或外观混合。
+float glassMeltShadowSd(float2 p, float2 halfSize, float reach) {
+    float2 S = max(abs(uSelfXform.xy), float2(1e-3));
+    float D = max(uSelfXform.z, 1e-3);
+    float2 P = p * S;
+    float sd = glassShadowSelfSd(p, halfSize, reach / D) * D;
+    if (uMeltCount > 0.5) {
+        float k = max(uMeltShape0.y, 1e-3);
+        float rough = glassRoundBox(P - uMeltBox0.xy, uMeltBox0.zw * max(abs(uMeltXform0.xy), float2(1e-3)) + 1.0, 0.0);
+        if (rough - sd < k + 12.0) {
+            float d = glassShadowNeighborSd(P, uMeltBox0, uMeltXform0,
+                uNearA0, uNearB0, uNearC0, uNearD0, uNearE0, uNearF0, uNearG0, reach);
+            sd = glassMelt(d, sd, k);
+        }
+    }
+    if (uMeltCount > 1.5) {
+        float k = max(uMeltShape1.y, 1e-3);
+        float rough = glassRoundBox(P - uMeltBox1.xy, uMeltBox1.zw * max(abs(uMeltXform1.xy), float2(1e-3)) + 1.0, 0.0);
+        if (rough - sd < k + 12.0) {
+            float d = glassShadowNeighborSd(P, uMeltBox1, uMeltXform1,
+                uNearA1, uNearB1, uNearC1, uNearD1, uNearE1, uNearF1, uNearG1, reach);
+            sd = glassMelt(d, sd, k);
+        }
+    }
+    if (uMeltCount > 2.5) {
+        float k = max(uMeltShape2.y, 1e-3);
+        float rough = glassRoundBox(P - uMeltBox2.xy, uMeltBox2.zw * max(abs(uMeltXform2.xy), float2(1e-3)) + 1.0, 0.0);
+        if (rough - sd < k + 12.0) {
+            float d = glassShadowNeighborSd(P, uMeltBox2, uMeltXform2,
+                uNearA2, uNearB2, uNearC2, uNearD2, uNearE2, uNearF2, uNearG2, reach);
+            sd = glassMelt(d, sd, k);
+        }
+    }
+    if (uMeltCount > 3.5) {
+        float k = max(uMeltShape3.y, 1e-3);
+        float rough = glassRoundBox(P - uMeltBox3.xy, uMeltBox3.zw * max(abs(uMeltXform3.xy), float2(1e-3)) + 1.0, 0.0);
+        if (rough - sd < k + 12.0) {
+            float d = glassShadowNeighborSd(P, uMeltBox3, uMeltXform3,
+                uNearA3, uNearB3, uNearC3, uNearD3, uNearE3, uNearF3, uNearG3, reach);
+            sd = glassMelt(d, sd, k);
+        }
+    }
+    return sd / D;
+}
+
 half4 main(float2 fragCoord) {
     float2 shapeSize = max(uShadowRect.zw - uShadowRect.xy, float2(1.0));
     float2 p = fragCoord - (uShadowRect.xy + uShadowRect.zw) * 0.5;
-    float2 nrm;
-    float sd;
-    if (uMeltCount > 0.5 || uDropCount > 0.5) {
-        float4 aw;
-        float selfSd;
-        float4 nearSide;
-        float lightWs;
-        float4 lightAw;
-        sd = glassMeltField(p, shapeSize * 0.5, uShadowReach, nrm, aw, selfSd, nearSide, lightWs, lightAw);
-    } else {
-        sd = glassSd(p, shapeSize * 0.5, uShadowReach, nrm);
-    }
+    float sd = glassMeltShadowSd(p, shapeSize * 0.5, uShadowReach);
     float outside = smoothstep(-uShadowFeather, uShadowFeather, sd);
     return half4(0.0, 0.0, 0.0, outside);
 }
