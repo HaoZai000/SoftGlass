@@ -283,7 +283,7 @@ private class DrawBackdropNode(
     }
     override fun ContentDrawScope.draw() {
         backdrop.contentVersion
-        if (effectScope.update(this)) updateEffects()
+        if (effectScope.update(this)) observeEffects()
         if (meltBinding == null && bud == null && pressLight == null) {
             clipToOwnShape { drawCardContents() }
             return
