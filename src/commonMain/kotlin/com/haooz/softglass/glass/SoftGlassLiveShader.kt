@@ -174,7 +174,8 @@ GlassLook glassSelfLook() {
 }
 """
 
-/** 无邻居、无水滴、无按压光斑时使用的轻量实时 shader，避免为未触发的融球功能付逐像素成本。 */
+/** 无邻居、无水滴、无按压光斑的独立轻量程序；保留给直接取源码的调用方。 */
+// 标准 runtimeShaderEffect 入口已统一复用 SELF_LIGHT 程序，避免普通态与首次按压各编译一份管线。
 val SOFT_GLASS_LIVE_PLAIN_SHADER = GLASS_SDF + GLASS_LIQUID + """
 uniform float uMeltBleed;
 """ + SOFT_GLASS_LIVE_CORE + GLASS_COLOR_LOOK + SOFT_GLASS_LIVE_SELF_LOOK + """
@@ -250,8 +251,8 @@ half4 main(float2 fragCoord) {
 """
 
 /**
- * 只有自身按压高光的实时 shader：保留完整路径相同的光斑公式，
- * 但不包含融球 SDF、邻居 uniform、外观数组或水滴代码。
+ * 实时玻璃的常规程序：未按压时零光强分支原样返回调色结果，按压时叠加与完整路径相同的光斑公式。
+ * 普通态和首次按压共用这一份程序，不包含融球邻居、外观数组或水滴代码。
  */
 val SOFT_GLASS_LIVE_SELF_LIGHT_SHADER = GLASS_SDF + GLASS_LIQUID + """
 uniform float uMeltBleed;
