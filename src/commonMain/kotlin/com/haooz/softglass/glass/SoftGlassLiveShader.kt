@@ -209,7 +209,7 @@ half4 main(float2 fragCoord) {
 
     float3 refractionCol;
     if (inner) {
-        refractionCol = sampleColorRGBA(fragCoord, fragCoord).rgb;
+        refractionCol = centerSample.rgb;
     } else if (uLiquid0.x > 0.5) {
         refractionCol = sampleLiquidContent(fragCoord, p, halfSize, nrm, sd);
     } else {
@@ -230,7 +230,7 @@ half4 main(float2 fragCoord) {
         materialRgb = addLight(materialRgb, reflectionCol, (1.0 - w) * uCfg1.w * edgeGate);
     }
 
-    float3 bigCol = contentBig(fragCoord, sampleColorRGBA(fragCoord, fragCoord).rgb);
+    float3 bigCol = contentBig(fragCoord, centerSample.rgb);
     GlassLook look = glassSelfLook();
     float4 glassMaterial = processGlassColorLook(materialRgb, bigCol, look);
 
@@ -351,7 +351,7 @@ half4 main(float2 fragCoord) {
 
     float3 refractionCol;
     if (inner) {
-        refractionCol = sampleColorRGBA(fragCoord, fragCoord).rgb;
+        refractionCol = centerSample.rgb;
     } else if (uLiquid0.x > 0.5) {
         refractionCol = sampleLiquidContent(fragCoord, p, halfSize, nrm, sd);
     } else {
@@ -372,7 +372,7 @@ half4 main(float2 fragCoord) {
         materialRgb = addLight(materialRgb, reflectionCol, (1.0 - w) * uCfg1.w * edgeGate);
     }
 
-    float3 bigCol = contentBig(fragCoord, sampleColorRGBA(fragCoord, fragCoord).rgb);
+    float3 bigCol = contentBig(fragCoord, centerSample.rgb);
     GlassLook look = glassSelfLook();
     float4 glassMaterial = processGlassColorLook(materialRgb, bigCol, look);
 
@@ -573,7 +573,7 @@ half4 main(float2 fragCoord) {
 
     float3 refractionCol;
     if (inner) {
-        refractionCol = sampleColorRGBA(fragCoord, fragCoord).rgb;
+        refractionCol = centerSample.rgb;
     } else if (uLiquid0.x > 0.5) {
         refractionCol = sampleLiquidContent(fragCoord, p, halfSize, nrm, sd);
     } else {
@@ -596,7 +596,7 @@ half4 main(float2 fragCoord) {
         materialRgb = addLight(materialRgb, reflectionCol, (1.0 - w) * uCfg1.w * edgeGate);
     }
 
-    float3 bigCol = contentBig(fragCoord, sampleColorRGBA(fragCoord, fragCoord).rgb);
+    float3 bigCol = contentBig(fragCoord, centerSample.rgb);
 
     // 桥面通常只占面板很小一块；权重为 0 的像素直接读自身材质，避免整块面板做四路加权。
     float awMax = max(max(aw.x, aw.y), max(aw.z, aw.w));
