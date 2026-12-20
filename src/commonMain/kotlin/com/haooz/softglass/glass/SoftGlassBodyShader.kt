@@ -373,6 +373,26 @@ float4 processLighting(float4 color, float3 normal, float x, float falloffEnd) {
 half4 main(float2 fragCoord) {
     float2 halfSize = uSize * 0.5;
     float2 p = fragCoord - uPanelCenter;
+    float2 ab = halfSize - abs(p);
+    float edgeInner = 0.85 * uEdgePx;
+    bool deepInterior = uCapsule < 0.5 && uEdgePx > 0.0 && uDebug <= 0.5 && (
+        (ab.x > uExt.x + uEdgePx + 2.0 && ab.y > edgeInner) ||
+        (ab.y > uExt.y + uEdgePx + 2.0 && ab.x > edgeInner)
+    );
+    if (deepInterior) {
+        float2 texPx = (uOrigin + fragCoord) * uTexMap.xy + uTexMap.zw;
+        float3 refractionCol = sampleLevel(texPx) * uBackdropGain;
+        float3 bigCol = sampleCoarse(texPx) * uBackdropGain;
+        float4 glassMaterial = processGlassColor(refractionCol, bigCol);
+        float tEdge = smoothstep(0.0, 1.0, (fragCoord.y - (uPanelCenter.y - halfSize.y)) / max(uSize.y, 1.0));
+        glassMaterial.rgb += tEdge * tEdge * uInnerBottom;
+        if (uUsePowGate > 0.5) {
+            glassMaterial = pow(glassMaterial, float4(uColorPow));
+        }
+        glassMaterial.rgb = mix(clamp(glassMaterial.rgb, float3(0.0), float3(1.0)), uGlassColor.rgb, uUnshade);
+        glassMaterial.a *= uAlpha;
+        return half4(glassMaterial.rgb * glassMaterial.a, glassMaterial.a);
+    }
     float2 nrm;
     float sd = glassSd(p, halfSize, uEdgePx + 2.0, nrm);
     if (sd > 0.0) { return half4(0.0); }
