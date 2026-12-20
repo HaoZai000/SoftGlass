@@ -31,7 +31,7 @@ internal abstract class GlassEffectScopeImpl : GlassEffectScope {
     override val downsampleScale: Float = 1f
 
     override fun obtainShader(key: String, source: String): GlassRuntimeShader =
-        GlassShaderRegistry.obtain(key, source)
+        GlassShaderRegistry.obtainShared(source)
 
     fun update(scope: DrawScope): Boolean {
         val changed = scope.density != density || scope.fontScale != fontScale ||

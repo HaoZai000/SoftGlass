@@ -22,10 +22,21 @@ expect fun createGlassRuntimeShader(source: String): GlassRuntimeShader
 
 expect fun GlassRuntimeShader.asComposeShader(): Shader
 
-/** 进程级共享编译程序池：只按 key 命中，源码不参与比较——改了源码必须换 key。 */
+/** 进程级共享编译程序池。 */
 object GlassShaderRegistry {
-    private val shaders = mutableMapOf<String, GlassRuntimeShader>()
+    private val keyed = mutableMapOf<String, GlassRuntimeShader>()
+    private val bySource = mutableMapOf<String, GlassRuntimeShader>()
 
+    /** 每节点独占：uniform 在两次效果创建之间持续可变，适合融球投影这类持有实例的调用方。 */
     fun obtain(key: String, source: String): GlassRuntimeShader =
-        shaders.getOrPut(key) { createGlassRuntimeShader(source) }
+        keyed.getOrPut(key) { createGlassRuntimeShader(source) }
+
+    /**
+     * 按源码共享：用于创建 RenderEffect 的实时玻璃。
+     *
+     * Skia 会用当前 builder 的值复制出独立滤镜，因此每个节点仍拿自己的 uniform 快照；
+     * 复用同一个 SkRuntimeEffect 可避免同内容的按钮 / 卡片反复生成 GPU pipeline。
+     */
+    fun obtainShared(source: String): GlassRuntimeShader =
+        bySource.getOrPut(source) { createGlassRuntimeShader(source) }
 }

@@ -7,10 +7,11 @@ import com.haooz.softglass.glass.GlassMeltUniforms
 internal enum class LiveShaderVariant(val neighborSlots: Int) {
     /** 调用方自带源码，沿用完整融球 uniform 约定。 */
     CUSTOM(4),
-    /** 无邻居、无水滴、无高光。 */
+    /** 兼容直接调用的普通程序；标准效果链已改用 [SELF_LIGHT]。 */
     PLAIN(0),
-    /** 只有自身按压高光，不包含融球邻居或水滴。 */
+    /** 普通态与自身按压高光共用的程序，不包含融球邻居或水滴。 */
     SELF_LIGHT(0),
+    /** 旧的低邻居数特化值；标准效果链现统一走 [MELT_4]，保留枚举避免破坏内部调用。 */
     MELT_1(1),
     MELT_2(2),
     MELT_3(3),
