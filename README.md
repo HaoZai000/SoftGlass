@@ -445,6 +445,8 @@ maven("https://cdn.jsdelivr.net/gh/HaoZai000/NexioUI@maven-repo") {
 }
 ```
 
+发版流程：同步 `build.gradle.kts` 的 `softglass.version` 默认值、`CHANGELOG.md`、本 README 坐标；提交 `chore(release): SoftGlass <version>` 并打同名轻量 tag 推送；iOS 变体需把 `group` 临时改成 `com.github.HaoZai000.SoftGlass`，`./gradlew publishToMavenLocal -Dmaven.repo.local=<临时目录> -Psoftglass.wasm=false`，再连同 NexioUI 的新制品一起推到 `HaoZai000/NexioUI` 仓库的 `maven-repo` 分支（完整步骤见 NexioUI 的 `AGENT.md` §16）。
+
 ## 九、许可
 
 效果绘制的参数与曲线来自对 HyperOS 系统渲染层 shader 的逆向分析，具体数值经过适配调整。
