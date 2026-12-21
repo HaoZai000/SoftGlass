@@ -437,6 +437,14 @@ Icon(..., Modifier.glassBudRide(bud, index = 0))
 ./gradlew build -Psoftglass.ios=false    # 跳过 Kotlin/Native，只编 Android + JVM
 ```
 
+iOS 变体（`iosArm64` / `iosSimulatorArm64`）随 NexioUI 仓库的 `maven-repo` 分支一起发布，坐标不变（`com.github.HaoZai000.SoftGlass:softglass:<version>`）：
+
+```kotlin
+maven("https://cdn.jsdelivr.net/gh/HaoZai000/NexioUI@maven-repo") {
+    content { includeGroup("com.github.HaoZai000.SoftGlass") }
+}
+```
+
 ## 九、许可
 
 效果绘制的参数与曲线来自对 HyperOS 系统渲染层 shader 的逆向分析，具体数值经过适配调整。
