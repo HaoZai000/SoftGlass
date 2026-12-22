@@ -11,7 +11,9 @@ internal enum class LiveShaderVariant(val neighborSlots: Int) {
     PLAIN(0),
     /** 普通态与自身按压高光共用的程序，不包含融球邻居或水滴。 */
     SELF_LIGHT(0),
-    /** 旧的低邻居数特化值；标准效果链现统一走 [MELT_4]，保留枚举避免破坏内部调用。 */
+    /** 只有水滴链、没有邻居：不声明任何邻居 uniform / 并集代码。 */
+    DROPS(0),
+    /** 低邻居数特化值；标准效果链 1～2 个邻居走 [MELT_2]，3 个及以上走 [MELT_4]。 */
     MELT_1(1),
     MELT_2(2),
     MELT_3(3),

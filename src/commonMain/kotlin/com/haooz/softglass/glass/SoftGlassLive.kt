@@ -197,6 +197,7 @@ fun GlassRuntimeShader.applySoftGlass(
                 bleedPx = if (meltFrame != null) pad else 0f,
                 selfAppearance = appearance,
                 neighborCapacity = shaderVariant.neighborSlots,
+                supportsLookSame = shaderVariant != LiveShaderVariant.CUSTOM,
             )
         }
     }

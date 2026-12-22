@@ -19,24 +19,25 @@ fun GlassEffectScope.runtimeShaderEffect(
 ) {
     if (!isRuntimeShaderEffectSupported()) return
     val frame = LiveShaderBuildScope.meltFrame
-    // 普通态也走带自高光的程序：uSelfLight 静默时直接原样返回颜色，画面与 PLAIN 一致。
-    // 这样首次按压只改 uniform，不再额外编译第二份 GPU pipeline。
     val needsMelt = frame != null && (frame.neighbors.isNotEmpty() || frame.drops.isNotEmpty())
     val variant = when {
         shaderString != SOFT_GLASS_LIVE_SHADER -> LiveShaderVariant.CUSTOM
-        needsMelt -> LiveShaderVariant.MELT_4
-        else -> LiveShaderVariant.SELF_LIGHT
+        !needsMelt -> LiveShaderVariant.SELF_LIGHT
+        frame.neighbors.isEmpty() -> LiveShaderVariant.DROPS
+        frame.neighbors.size <= 2 -> LiveShaderVariant.MELT_2
+        else -> LiveShaderVariant.MELT_4
     }
     val source = when (variant) {
         LiveShaderVariant.SELF_LIGHT -> SOFT_GLASS_LIVE_SELF_LIGHT_SHADER
         LiveShaderVariant.CUSTOM -> shaderString
         else -> softGlassLiveMeltShader(variant.neighborSlots)
     }
-    // 融球固定用四槽超集：1→2→3→4 个邻居只改 uMeltCount，不因邻居数换程序再编译。
+    // 缓存键按邻居槽数区分：2 槽与 4 槽是两份独立的 GPU 程序。
     val variantSuffix = when (variant) {
         LiveShaderVariant.SELF_LIGHT -> ":light"
         LiveShaderVariant.CUSTOM -> ""
-        else -> ":melt4"
+        LiveShaderVariant.DROPS -> ":drops"
+        else -> ":melt${variant.neighborSlots}"
     }
     val scopedKey = LiveShaderBuildScope.scopedKey(key + variantSuffix)
     // 建 shader 时记下当前外扩量，applySoftGlass 自己折算采样层尺寸，调用点不用传

@@ -386,7 +386,7 @@ half4 main(float2 fragCoord) {
         glassMaterial = pow(glassMaterial, float4(look.colorPow));
     }
     glassMaterial.rgb = mix(clamp(glassMaterial.rgb, float3(0.0), float3(1.0)), look.glassColor, look.unshade);
-    glassMaterial.rgb = glassApplySelfLight(glassMaterial.rgb, p);
+    if (uSelfLightA.w > 0.0001) { glassMaterial.rgb = glassApplySelfLight(glassMaterial.rgb, p); }
     float baseAlpha = clamp(look.alpha, 0.0, 1.0) * finalAlpha * coverage;
     glassMaterial.a *= baseAlpha;
     return half4(glassMaterial.rgb * glassMaterial.a, glassMaterial.a);
@@ -398,7 +398,7 @@ half4 main(float2 fragCoord) {
  * maxNeighbors=1 时只声明一套邻居几何 / 外观 / 光源 uniform，避免低端 GPU 为三个空槽付费。
  */
 internal fun buildSoftGlassLiveMeltShader(maxNeighbors: Int): String {
-    require(maxNeighbors in 1..4)
+    require(maxNeighbors in 0..4)
     val comps = arrayOf("x", "y", "z", "w")
     return buildString {
         append(GLASS_SDF)
@@ -456,15 +456,23 @@ float3 glassSpotLightRaw(float2 p, float2 pos, float4 la, float4 lb) {
 """
         )
         appendLine("float3 glassApplyLights(float3 color, float2 p, float ws, float4 aw) {")
-        val clearLight = (0 until maxNeighbors).joinToString(" && ") { "aw.${comps[it]} <= 0.0001" }
-        appendLine("    if (uSelfLightA.w <= 0.0001 && $clearLight) return color;")
+        val clears = listOf("uSelfLightA.w <= 0.0001") +
+            (0 until maxNeighbors).map { "aw.${comps[it]} <= 0.0001" }
+        appendLine("    if (${clears.joinToString(" && ")}) return color;")
         appendLine("    float3 lighting = float3(0.0);")
         appendLine("    float2 noiseCoord = float2(0.0);")
         appendLine("    float noiseWeight = 0.0;")
         appendLine("    float noiseStrengthWeighted = 0.0;")
         appendLine("    float2 selfScale = max(abs(uSelfXform.xy), float2(1e-3));")
-        appendLine("    float3 l = glassSpotLightRaw(p, uSelfLightA.xy, uSelfLightA, uSelfLightB) * ws;")
-        appendLine("    float c = glassSpotLuma(l);")
+        appendLine("    float3 l = float3(0.0);")
+        appendLine("    float c = 0.0;")
+        appendLine("    if (uSelfLightA.w > 0.0001) {")
+        appendLine("        float2 selfDelta = p - uSelfLightA.xy;")
+        appendLine("        if (dot(selfDelta, selfDelta) < uSelfLightA.z * uSelfLightA.z) {")
+        appendLine("            l = glassSpotLightRaw(p, uSelfLightA.xy, uSelfLightA, uSelfLightB) * ws;")
+        appendLine("            c = glassSpotLuma(l);")
+        appendLine("        }")
+        appendLine("    }")
         appendLine("    lighting += l;")
         appendLine("    noiseCoord += p * c;")
         appendLine("    noiseWeight += c;")
@@ -472,14 +480,17 @@ float3 glassSpotLightRaw(float2 p, float2 pos, float4 la, float4 lb) {
         for (i in 0 until maxNeighbors) {
             val comp = comps[i]
             appendLine("    if (aw.$comp > 0.0001) {")
-            appendLine("        float3 ni = glassSpotLightRaw(p, uLightA$i.xy, uLightA$i, uLightB$i) * aw.$comp;")
-            appendLine("        float nc = glassSpotLuma(ni);")
-            appendLine("        float2 ownerCoord = (p * selfScale - uMeltBox$i.xy) /")
-            appendLine("            max(abs(uMeltXform$i.xy), float2(1e-3));")
-            appendLine("        lighting += ni;")
-            appendLine("        noiseCoord += ownerCoord * nc;")
-            appendLine("        noiseWeight += nc;")
-            appendLine("        noiseStrengthWeighted += uLightB$i.w * nc;")
+            appendLine("        float2 lightDelta$i = p - uLightA$i.xy;")
+            appendLine("        if (dot(lightDelta$i, lightDelta$i) < uLightA$i.z * uLightA$i.z) {")
+            appendLine("            float3 ni = glassSpotLightRaw(p, uLightA$i.xy, uLightA$i, uLightB$i) * aw.$comp;")
+            appendLine("            float nc = glassSpotLuma(ni);")
+            appendLine("            float2 ownerCoord = (p * selfScale - uMeltBox$i.xy) /")
+            appendLine("                max(abs(uMeltXform$i.xy), float2(1e-3));")
+            appendLine("            lighting += ni;")
+            appendLine("            noiseCoord += ownerCoord * nc;")
+            appendLine("            noiseWeight += nc;")
+            appendLine("            noiseStrengthWeighted += uLightB$i.w * nc;")
+            appendLine("        }")
             appendLine("    }")
         }
         appendLine("    float alpha = glassSpotLuma(lighting);")
@@ -527,6 +538,8 @@ float3 glassSpotLightRaw(float2 p, float2 pos, float4 la, float4 lb) {
         emit("bgBri", "uCfg5.z") { i, _ -> "uAppG$i.w * aw.${comps[i]}" }
         appendLine("    return look;")
         appendLine("}")
+        val lightGuard = (listOf("uSelfLightA.w") + (0 until maxNeighbors).map { "uLightA$it.w" })
+            .joinToString(" > 0.0001 || ") + " > 0.0001"
         append(
             """
 half4 main(float2 fragCoord) {
@@ -599,8 +612,11 @@ half4 main(float2 fragCoord) {
     float3 bigCol = contentBig(fragCoord, centerSample.rgb);
 
     // 桥面通常只占面板很小一块；权重为 0 的像素直接读自身材质，避免整块面板做四路加权。
+    // 所有邻居外观与自身一致时（uMeltLookSame）同样直接读自身材质：加权和恒等于自身。
     float awMax = max(max(aw.x, aw.y), max(aw.z, aw.w));
-    GlassLook look = uMeltCount > 0.5 && awMax > 0.001 ? glassMeltedLook(aw) : glassSelfLook();
+    GlassLook look = uMeltCount > 0.5 && uMeltLookSame < 0.5 && awMax > 0.001
+        ? glassMeltedLook(aw)
+        : glassSelfLook();
 
     float4 glassMaterial = processGlassColorLook(materialRgb, bigCol, look);
 
@@ -616,7 +632,9 @@ half4 main(float2 fragCoord) {
         glassMaterial = pow(glassMaterial, float4(look.colorPow));
     }
     glassMaterial.rgb = mix(clamp(glassMaterial.rgb, float3(0.0), float3(1.0)), look.glassColor, look.unshade);
-    glassMaterial.rgb = glassApplyLights(glassMaterial.rgb, p, lightWs, lightAw);
+    if ($lightGuard) {
+        glassMaterial.rgb = glassApplyLights(glassMaterial.rgb, p, lightWs, lightAw);
+    }
     float baseAlpha = clamp(look.alpha, 0.0, 1.0) * finalAlpha * coverage;
     if (uMeltCount > 0.5) {
         glassMaterial.a *= glassMeltCover(p, reach, baseAlpha, selfSd, nearSide);
@@ -630,14 +648,13 @@ half4 main(float2 fragCoord) {
     }
 }
 
-private val SOFT_GLASS_LIVE_MELT_CACHE = arrayOfNulls<String>(4)
+private val SOFT_GLASS_LIVE_MELT_CACHE = arrayOfNulls<String>(5)
 
-/** 按实际邻居数按需生成；缓存键与 uniform 槽数严格对应。 */
+/** 按实际邻居数（0 = 仅水滴）按需生成；缓存键与 uniform 槽数严格对应。 */
 internal fun softGlassLiveMeltShader(maxNeighbors: Int): String {
-    require(maxNeighbors in 1..4)
-    val index = maxNeighbors - 1
-    return SOFT_GLASS_LIVE_MELT_CACHE[index]
-        ?: buildSoftGlassLiveMeltShader(maxNeighbors).also { SOFT_GLASS_LIVE_MELT_CACHE[index] = it }
+    require(maxNeighbors in 0..4)
+    return SOFT_GLASS_LIVE_MELT_CACHE[maxNeighbors]
+        ?: buildSoftGlassLiveMeltShader(maxNeighbors).also { SOFT_GLASS_LIVE_MELT_CACHE[maxNeighbors] = it }
 }
 
 /** 融球 / 水滴 / 邻居高光的完整四邻居程序，供直接引用与兼容测试使用。 */

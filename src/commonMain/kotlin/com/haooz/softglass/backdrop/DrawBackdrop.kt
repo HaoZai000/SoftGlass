@@ -56,6 +56,7 @@ import com.haooz.softglass.melt.nextGlassMeltToken
 import com.haooz.softglass.platform.isRenderEffectSupported
 import kotlin.math.ceil
 import kotlin.math.max
+import kotlin.math.min
 
 private val DefaultShadow = { Shadow.Default }
 
@@ -288,7 +289,41 @@ private class DrawBackdropNode(
             clipToOwnShape { drawCardContents() }
             return
         }
-        drawBackdropLayer()
+        val p = padding
+        val budState = bud
+        if (budState != null && p > 0f) {
+            val drops = budState.frameDrops()
+            if (drops.isEmpty()) {
+                clipRect(-p, -p, size.width + p, size.height + p) { drawBackdropLayer() }
+            } else {
+                val cx = size.width * 0.5f
+                val cy = size.height * 0.5f
+                // 节点四周留 24px 安全边：模糊 / 折射 / Mirror 平铺在裁剪边界内仍与整层一致。
+                val m = 24f
+                var l = -m
+                var t = -m
+                var r = size.width + m
+                var b = size.height + m
+                for (i in drops.indices) {
+                    val d = drops[i]
+                    val rad = max(d.radiusX, d.radiusY) + d.softness + m
+                    l = min(l, cx + d.x - rad)
+                    t = min(t, cy + d.y - rad)
+                    r = max(r, cx + d.x + rad)
+                    b = max(b, cy + d.y + rad)
+                }
+                clipRect(
+                    max(l, -p),
+                    max(t, -p),
+                    min(r, size.width + p),
+                    min(b, size.height + p),
+                ) { drawBackdropLayer() }
+            }
+        } else {
+            // 滤镜外扩再留 32px，边缘折射/反射采样跨过采样层边时结果与整层不裁逐像素一致。
+            val e = 32f
+            clipRect(-p - e, -p - e, size.width + p + e, size.height + p + e) { drawBackdropLayer() }
+        }
         clipToOwnShape {
             onDrawSurface?.invoke(this)
             drawContent()

@@ -179,8 +179,10 @@ internal fun GlassRuntimeShader.applyMeltUniforms(
     bleedPx: Float,
     selfAppearance: GlassMeltAppearance? = null,
     neighborCapacity: Int = 4,
+    /** 目标程序是否声明了 uMeltLookSame（自建融球变体才有；自定义源码不灌）。 */
+    supportsLookSame: Boolean = false,
 ) {
-    val capacity = neighborCapacity.coerceIn(1, 4)
+    val capacity = neighborCapacity.coerceIn(0, 4)
     val state = (this as? MeltUniformHost)?.meltUniformState
     // frame == null 时整组 uniform 都回落默认值；已经灌过默认值的 shader 上重复灌 60+ 个值纯属浪费
     if (frame == null && state != null && state.defaultsApplied) return
@@ -297,6 +299,23 @@ internal fun GlassRuntimeShader.applyMeltUniforms(
     }
     setFloatUniform("uMeltFade", frame?.fadePx ?: 0f)
     setFloatUniform("uMeltBleed", bleedPx.coerceAtLeast(0f))
+    if (supportsLookSame) {
+        // 邻居外观与自身一致时 shader 直接走 glassSelfLook()：加权和恒等于自身材质。
+        var lookSame = frame != null && selfAppearance != null
+        if (lookSame && count > 0) {
+            val self = selfAppearance!!
+            var i = 0
+            while (i < count) {
+                val n = neighbors?.getOrNull(i)
+                if (n != null && (n.appearance ?: self) != self) {
+                    lookSame = false
+                    break
+                }
+                i++
+            }
+        }
+        setFloatUniform("uMeltLookSame", if (lookSame) 1f else 0f)
+    }
     if (state != null) state.defaultsApplied = frame == null
 }
 

@@ -38,6 +38,7 @@ import com.haooz.softglass.platform.asComposeShader
 import com.haooz.softglass.platform.isRuntimeShaderSupported
 import androidx.compose.foundation.shape.CornerSize
 import com.haooz.softglass.shape.ContinuousRoundedRectangle
+import kotlin.math.max
 import kotlin.math.min
 
 /**
@@ -238,10 +239,68 @@ private class GlassMeltShadowNode(
             val glassTop = (size.height - glassHeight) * 0.5f
             val shader = configureShader(activeBinding, frame, density, glassWidth, glassHeight, glassLeft, glassTop)
             maskPaint.shader = shader.asComposeShader()
-            canvas.drawRect(bounds, maskPaint)
+            val cull = maskCullRect(
+                frame = frame,
+                width = size.width,
+                height = size.height,
+                reach = activeBinding.registry.config.reach.value * density + 2f,
+                feather = SHADOW_FEATHER,
+                bounds = bounds,
+            )
+            if (cull != null) canvas.drawRect(cull, maskPaint)
         }
         canvas.restore()
         drawContent()
+    }
+
+    /**
+     * 遮罩需要落笔的包围盒（节点本地 px）：主体矩形 ∪ 每个邻居的矩形 ∪ 每颗水滴的包围圆，
+     * 各向外放宽 `k/4` 上限（k ≤ 2×reach → 最多鼓出 reach/2）与羽化带宽，再裁到阴影层 [bounds]。
+     */
+    private fun maskCullRect(
+        frame: GlassMeltUniforms,
+        width: Float,
+        height: Float,
+        reach: Float,
+        feather: Float,
+        bounds: Rect,
+    ): Rect? {
+        val margin = reach * 0.5f + feather + 2f
+        var left = -margin
+        var top = -margin
+        var right = width + margin
+        var bottom = height + margin
+        val sx = max(frame.selfScaleX, 1e-3f)
+        val sy = max(frame.selfScaleY, 1e-3f)
+        val neighbors = frame.neighbors
+        for (i in neighbors.indices) {
+            val n = neighbors[i]
+            val cx = width * 0.5f + n.centerX / sx
+            val cy = height * 0.5f + n.centerY / sy
+            val hx = n.halfWidth * n.scaleX / sx + margin
+            val hy = n.halfHeight * n.scaleY / sy + margin
+            left = min(left, cx - hx)
+            top = min(top, cy - hy)
+            right = max(right, cx + hx)
+            bottom = max(bottom, cy + hy)
+        }
+        val drops = frame.drops
+        for (i in drops.indices) {
+            val d = drops[i]
+            val cx = width * 0.5f + d.x
+            val cy = height * 0.5f + d.y
+            val r = max(max(d.radiusX, d.radiusY), d.radius) + margin
+            left = min(left, cx - r)
+            top = min(top, cy - r)
+            right = max(right, cx + r)
+            bottom = max(bottom, cy + r)
+        }
+        left = max(left, bounds.left)
+        top = max(top, bounds.top)
+        right = min(right, bounds.right)
+        bottom = min(bottom, bounds.bottom)
+        if (right <= left || bottom <= top) return null
+        return Rect(left, top, right, bottom)
     }
 
     private fun ContentDrawScope.buildMaskFrame(binding: GlassMeltBinding, size: Size): GlassMeltUniforms? {
@@ -284,10 +343,12 @@ private class GlassMeltShadowNode(
             "uShadowReach",
             (binding.registry.config.reach.value * density) + 2f,
         )
-        shader.setFloatUniform("uShadowFeather", 0.75f)
+        shader.setFloatUniform("uShadowFeather", SHADOW_FEATHER)
         return shader
     }
 }
+
+private const val SHADOW_FEATHER = 0.75f
 
 private const val GLASS_MELT_SHADOW_KEY = "softglass.glass-melt-shadow.v2"
 
@@ -302,13 +363,24 @@ float glassShadowDropSd(float2 p, float4 drop, float4 radii) {
     return (length(q / r) - 1.0) * min(r.x, r.y);
 }
 
+// 与主体同一早退：d - sd >= k 时 smooth-min 恒等于 sd，先用包围圆下界跳过整颗水滴求值。
+float glassShadowDropMelt(float2 p, float sd, float4 drop, float4 radii) {
+    float k = max(drop.w, 1e-3);
+    float2 r = max(radii.xy, float2(1e-3));
+    float2 q = p - drop.xy;
+    float thresh = sd + k + max(r.x, r.y);
+    if (thresh <= 0.0 || dot(q, q) >= thresh * thresh) { return sd; }
+    float d = glassShadowDropSd(p, drop, radii);
+    return d - sd >= k ? sd : glassMelt(d, sd, k);
+}
+
 float glassShadowSelfSd(float2 p, float2 halfSize, float reach) {
     float2 ignored;
     float sd = glassSd(p, halfSize, reach, ignored);
-    if (uDropCount > 0.5) sd = glassMelt(glassShadowDropSd(p, uDrop0, uDropR0), sd, max(uDrop0.w, 1e-3));
-    if (uDropCount > 1.5) sd = glassMelt(glassShadowDropSd(p, uDrop1, uDropR1), sd, max(uDrop1.w, 1e-3));
-    if (uDropCount > 2.5) sd = glassMelt(glassShadowDropSd(p, uDrop2, uDropR2), sd, max(uDrop2.w, 1e-3));
-    if (uDropCount > 3.5) sd = glassMelt(glassShadowDropSd(p, uDrop3, uDropR3), sd, max(uDrop3.w, 1e-3));
+    if (uDropCount > 0.5) sd = glassShadowDropMelt(p, sd, uDrop0, uDropR0);
+    if (uDropCount > 1.5) sd = glassShadowDropMelt(p, sd, uDrop1, uDropR1);
+    if (uDropCount > 2.5) sd = glassShadowDropMelt(p, sd, uDrop2, uDropR2);
+    if (uDropCount > 3.5) sd = glassShadowDropMelt(p, sd, uDrop3, uDropR3);
     return sd;
 }
 

@@ -45,6 +45,13 @@ float glassG2Sd(float2 p, float2 halfSize, float reach,
         float2 hs = vert ? halfSize.yx : halfSize;
         // 折叠系：x 指向形状内部（越靠端头越负）、y 朝外为正
         float2 q = float2(hs.x - capR - abs(ps.x), abs(ps.y));
+        // 直边中段（离端头足够远）：最近点就在水平直边 y = capR 上，解析解与端头场逐位一致，
+        // 跳过肩部贝塞尔的 4 轮牛顿迭代（中段像素约占整块的两成到一半）。
+        if (q.x >= capEdge) {
+            float sx = ps.y < 0.0 ? -1.0 : 1.0;
+            nrm = vert ? float2(sx, 0.0) : float2(0.0, sx);
+            return q.y - capR;
+        }
         float2 ln;
         float sd = capsuleEndSdP(q, capR, capEdge, capBez, capA, ln);
         // 两个轴相对 `p` 的朝向相反：x 是折反的（∂q.x/∂p.x = -sign），y 是折正的，
@@ -87,7 +94,7 @@ float glassSd(float2 p, float2 halfSize, float reach, out float2 nrm) {
  * 所有数组都摊平成一维 uniform：两端 RuntimeShader 的按名灌参都不支持数组元素名。
  */
 internal fun buildGlassMeltShader(maxNeighbors: Int): String {
-    require(maxNeighbors in 1..4)
+    require(maxNeighbors in 0..4)
     val comps = arrayOf("x", "y", "z", "w")
     return buildString {
         appendLine("uniform float  uMeltCount;")
@@ -112,6 +119,8 @@ internal fun buildGlassMeltShader(maxNeighbors: Int): String {
         for (i in 0 until 4) appendLine("uniform float4 uDropR$i;")
         appendLine("uniform float  uMeltFade;")
         appendLine("uniform float  uMeltBleed;")
+        appendLine("// 1 = 所有邻居外观与自身一致：直接读自身材质，跳过多路加权混合（结果逐项相等）。")
+        appendLine("uniform float  uMeltLookSame;")
         for (letter in listOf("A", "B", "C", "D", "E", "G")) {
             for (i in 0 until maxNeighbors) {
                 appendLine("uniform float4 uApp$letter$i;")
@@ -124,7 +133,7 @@ internal fun buildGlassMeltShader(maxNeighbors: Int): String {
         for (i in 0 until maxNeighbors) appendLine("uniform float4 uLightB$i;")
         append(
             """
-// 经典 smooth-min。k 是桥的软度：越大融合越早、颈部越粗；两场距离相等处最多外鼓 k/4。
+// 经典 smooth-min。k 是桥的软度：越大融合越早、颈部越粗；两场距离相等处最多外鼓 k/4
 float glassMelt(float a, float b, float k) {
     float h = clamp(0.5 + 0.5 * (a - b) / k, 0.0, 1.0);
     return mix(a, b, h) - k * h * (1.0 - h);
@@ -170,37 +179,29 @@ float glassDropSd(float2 p, float4 drop, float4 radii, out float2 nrm) {
     return (length(q / r) - 1.0) * min(r.x, r.y);
 }
 
+// 单颗水滴与当前并集场的 smooth-min
+float glassMeltDrop(float2 p, float sd, inout float2 nrm, float4 drop, float4 radii) {
+    float k = max(drop.w, 1e-3);
+    float2 r = max(radii.xy, float2(1e-3));
+    float2 q = p - drop.xy;
+    float thresh = sd + k + max(r.x, r.y);
+    if (thresh <= 0.0 || dot(q, q) >= thresh * thresh) { return sd; }
+    float2 nd;
+    float d = glassDropSd(p, drop, radii, nd);
+    if (d - sd >= k) { return sd; }
+    float2 n;
+    float outSd = glassMeltStep(d, nd, sd, nrm, k, n);
+    nrm = n;
+    return outSd;
+}
+
 // 自身形状 + 水滴链：水滴逐颗融进主体与前面那颗，出来时是一串，断开时是一颗颗圆球。
 float glassMeltSelf(float2 p, float2 halfSize, float reach, out float2 nrm) {
     float sd = glassSd(p, halfSize, reach, nrm);
-    if (uDropCount > 0.5) {
-        float2 n;
-        float2 nd;
-        float d = glassDropSd(p, uDrop0, uDropR0, nd);
-        sd = glassMeltStep(d, nd, sd, nrm, max(uDrop0.w, 1e-3), n);
-        nrm = n;
-    }
-    if (uDropCount > 1.5) {
-        float2 n;
-        float2 nd;
-        float d = glassDropSd(p, uDrop1, uDropR1, nd);
-        sd = glassMeltStep(d, nd, sd, nrm, max(uDrop1.w, 1e-3), n);
-        nrm = n;
-    }
-    if (uDropCount > 2.5) {
-        float2 n;
-        float2 nd;
-        float d = glassDropSd(p, uDrop2, uDropR2, nd);
-        sd = glassMeltStep(d, nd, sd, nrm, max(uDrop2.w, 1e-3), n);
-        nrm = n;
-    }
-    if (uDropCount > 3.5) {
-        float2 n;
-        float2 nd;
-        float d = glassDropSd(p, uDrop3, uDropR3, nd);
-        sd = glassMeltStep(d, nd, sd, nrm, max(uDrop3.w, 1e-3), n);
-        nrm = n;
-    }
+    if (uDropCount > 0.5) { sd = glassMeltDrop(p, sd, nrm, uDrop0, uDropR0); }
+    if (uDropCount > 1.5) { sd = glassMeltDrop(p, sd, nrm, uDrop1, uDropR1); }
+    if (uDropCount > 2.5) { sd = glassMeltDrop(p, sd, nrm, uDrop2, uDropR2); }
+    if (uDropCount > 3.5) { sd = glassMeltDrop(p, sd, nrm, uDrop3, uDropR3); }
     return sd;
 }
 
@@ -255,14 +256,16 @@ float glassMeltSelfW(float2 p, float2 halfSize, float2 S, float D, float reach, 
             appendLine("                uNearA$i, uNearB$i, uNearC$i, uNearD$i, uNearE$i, uNearF$i, uNearG$i, reach, nn);")
             appendLine("            float diff = selfSd - d;")
             appendLine("            if (lightsActive) lw$i = glassMeltLightOwnership(diff, k);")
+            appendLine("            nearSide.${comps[i]} = diff;")
             appendLine("            if (nearField) {")
             appendLine("                w$i = glassMeltOwnership(diff, k);")
-            appendLine("                nearSide.${comps[i]} = diff;")
             appendLine("                sdW = glassMeltStep(d, nn, sdW, nW, k, n);")
             appendLine("                nW = n;")
             appendLine("            }")
-            appendLine("        } else if (lightsActive) {")
-            appendLine("            lw$i = glassMeltLightOwnership(selfSd - rough, k);")
+            appendLine("        } else {")
+            appendLine("            // 离带很远：round-box 上界已保证 cover 恒为 1，直接记哨兵，cover 里不再重算包围盒/邻居场。")
+            appendLine("            nearSide.${comps[i]} = -1e25;")
+            appendLine("            if (lightsActive) lw$i = glassMeltLightOwnership(selfSd - rough, k);")
             appendLine("        }")
             appendLine("    }")
         }
@@ -277,23 +280,9 @@ float glassMeltSelfW(float2 p, float2 halfSize, float2 S, float D, float reach, 
         appendLine()
         append(
             """
-// 单个邻居的分界系数（root 像素系）：有缓存距离时直接复用，否则先做 round-box 早退。
-float glassCoverTerm(float2 P, float selfSdW, float4 box, float4 shape, float4 xf,
-        float4 ga, float4 gb, float4 gc, float4 gd, float4 ge, float4 gf, float4 gg,
-        float fade, float reach, float baseAlpha, float cachedSide) {
-    float side;
-    if (cachedSide < 1e29) {
-        side = cachedSide;
-    } else {
-        float rough = glassRoundBox(P - box.xy, box.zw * max(abs(xf.xy), float2(1e-3)), shape.x);
-        float approx = selfSdW - rough;
-        float band = fade + 12.0;
-        if (approx > band) return 0.0;
-        if (approx < -band) return 1.0;
-        float2 nn;
-        float d = glassNeighborSd(P, box, shape, xf, ga, gb, gc, gd, ge, gf, gg, reach, nn);
-        side = selfSdW - d;
-    }
+// 单个邻居的分界系数（root 像素系）
+float glassCoverTerm(float4 shape, float fade, float baseAlpha, float side) {
+    if (side < -1e24) { return 1.0; }
     if (shape.z > 0.5) {
         float cN = smoothstep(-fade, fade, side);
         return clamp((1.0 - cN) / max(1.0 - baseAlpha * cN, 1e-5), 0.0, 1.0);
@@ -302,16 +291,12 @@ float glassCoverTerm(float2 P, float selfSdW, float4 box, float4 shape, float4 x
 }
 
 float glassMeltCover(float2 p, float reach, float baseAlpha, float selfSdW, float4 nearSide) {
-    float2 S = max(abs(uSelfXform.xy), float2(1e-3));
-    float2 P = p * S;
     float cover = 1.0;
 """
         )
         for (i in 0 until maxNeighbors) {
             appendLine("    if (uMeltCount > ${i}.5) {")
-            appendLine("        cover *= glassCoverTerm(P, selfSdW, uMeltBox$i, uMeltShape$i, uMeltXform$i,")
-            appendLine("            uNearA$i, uNearB$i, uNearC$i, uNearD$i, uNearE$i, uNearF$i, uNearG$i, uMeltFade, reach, baseAlpha,")
-            appendLine("            nearSide.${comps[i]});")
+            appendLine("        cover *= glassCoverTerm(uMeltShape$i, uMeltFade, baseAlpha, nearSide.${comps[i]});")
             appendLine("    }")
         }
         appendLine("    return cover;")
@@ -331,14 +316,11 @@ float liquidCircleMap(float t) {
     return 1.0 - sqrt(max(1.0 - t * t, 0.0));
 }
 
-// 柔光的 inner 是硬切：从 x ≈ uLiquid1.y 起方向光与反射整段消失。
-// 液态档把这两项在到达边界前收干净，否则折射带内侧会出现一条「折射突然消失」的直边。
 float liquidEdgeGate(float x) {
     if (uLiquid0.x <= 0.5) { return 1.0; }
     return 1.0 - smoothstep(uLiquid1.y * 0.45, uLiquid1.y, x);
 }
 
-// 位移为负 = 往形状内部采样：边缘的内容被「压」进来，形成凸透镜的挤压感。
 float2 liquidRefractOffset(float2 p, float2 nrm, float sd) {
     float band = clamp(-sd / max(uLiquid0.y, 1e-3), 0.0, 1.0);
     float amount = -liquidCircleMap(1.0 - band) * uLiquid0.z;
