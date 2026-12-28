@@ -16,7 +16,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.addOutline
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -147,20 +147,30 @@ fun Modifier.continuousBorder(
     color: () -> Color,
     cornerRadius: Dp,
     continuity: Continuity = Continuity.Default,
+): Modifier = continuousBorder(width, color, ContinuousRoundedRectangle(cornerRadius, continuity))
+
+/** 直接使用裁剪所用的 G2 形状，圆形、胶囊和非对称四角也走同一条路径。 */
+fun Modifier.continuousBorder(
+    width: Dp,
+    color: Color,
+    shape: ContinuousRoundedRectangle,
+): Modifier = continuousBorder({ width }, { color }, shape)
+
+fun Modifier.continuousBorder(
+    width: () -> Dp,
+    color: () -> Color,
+    shape: ContinuousRoundedRectangle,
 ): Modifier = drawWithCache {
-    val radiusPx = cornerRadius.toPx()
-    onDrawBehind {
-        val widthPx = width().toPx()
-        if (widthPx <= 0f) return@onDrawBehind
-        val innerW = size.width - widthPx
-        val innerH = size.height - widthPx
-        if (innerW <= 0f || innerH <= 0f) return@onDrawBehind
-        val innerRadius = (radiusPx - widthPx / 2f).coerceAtLeast(0f)
-        val path = continuity.createRoundedRectangleOutline(
-            Size(innerW, innerH), innerRadius, innerRadius, innerRadius, innerRadius,
-        ).toPath()
-        translate(widthPx / 2f, widthPx / 2f) {
-            drawPath(path = path, color = color(), style = Stroke(widthPx))
+    if (size.isEmpty()) return@drawWithCache onDrawWithContent { drawContent() }
+    val edge = shape.createOutline(size, layoutDirection, this).toPath()
+    onDrawWithContent {
+        drawContent()
+        val stroke = width().toPx()
+        val ink = color()
+        if (stroke <= 0f || ink.alpha <= 0f) return@onDrawWithContent
+        // 只保留沿原轮廓绘制的内半边，避免缩放路径改变转角曲率，或被封面盖住。
+        clipPath(edge) {
+            drawPath(edge, ink, style = Stroke(stroke * 2f))
         }
     }
 }
@@ -182,4 +192,7 @@ fun Path.addContinuousRoundRect(
     return this
 }
 
-private fun Outline.toPath(): Path = (this as Outline.Generic).path
+private fun Outline.toPath(): Path = when (this) {
+    is Outline.Generic -> path
+    else -> Path().apply { addOutline(this@toPath) }
+}

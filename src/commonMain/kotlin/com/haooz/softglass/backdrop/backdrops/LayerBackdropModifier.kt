@@ -27,7 +27,7 @@ fun Modifier.layerBackdrop(
     mustRecord: (() -> Boolean)? = null,
     recordScale: Float = backdrop.recordScale,
     alwaysRecord: Boolean = false,
-): Modifier = this then LayerBackdropElement(backdrop, recordKey, mustRecord, recordScale, alwaysRecord)
+): Modifier = this then LayerBackdropElement(backdrop, recordKey, mustRecord, recordScale.normalizedScale(), alwaysRecord)
 
 private class LayerBackdropElement(
     val backdrop: LayerBackdrop,
@@ -48,10 +48,7 @@ private class LayerBackdropElement(
         node.recordKey = recordKey
         node.mustRecord = mustRecord
         node.alwaysRecord = alwaysRecord
-        if (node.recordScale != recordScale) {
-            node.recordScale = recordScale
-            node.markNeedsRecord()
-        }
+        node.recordScale = recordScale
         node.markNeedsRecord()
         node.invalidateDraw()
     }
@@ -104,10 +101,8 @@ private class LayerBackdropNode(
         val force = mustRecord?.invoke() == true
         val shouldRecord = alwaysRecord || force || needsRecord || recordedW != w || recordedH != h
         if (shouldRecord) {
-            needsRecord = false
-            recordedW = w
-            recordedH = h
-            val rs = recordScale.coerceIn(0.1f, 1f)
+            needsRecord = true
+            val rs = recordScale
             val recorded = recordLayer(
                 this@LayerBackdropNode,
                 backdrop.graphicsLayer,
@@ -119,14 +114,21 @@ private class LayerBackdropNode(
                 val canvas = drawContext.canvas
                 if (rs != 1f) {
                     canvas.save()
-                    canvas.scale(rs, rs)
-                    backdrop.onDraw(this@draw)
-                    canvas.restore()
+                    try {
+                        canvas.scale(rs, rs)
+                        backdrop.onDraw(this@draw)
+                    } finally {
+                        canvas.restore()
+                    }
                 } else {
                     backdrop.onDraw(this@draw)
                 }
             }
             if (recorded) {
+                needsRecord = false
+                recordedW = w
+                recordedH = h
+                backdrop.recordedScale = rs
                 backdrop.contentVersion++
                 if (backdrop.contentOnlyCapture) {
                     if (rs != 1f) {

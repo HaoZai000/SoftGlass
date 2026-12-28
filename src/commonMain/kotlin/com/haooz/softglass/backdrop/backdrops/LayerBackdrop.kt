@@ -42,6 +42,7 @@ class LayerBackdrop internal constructor(
     internal val onDraw: ContentDrawScope.() -> Unit,
 ) : GlassBackdrop {
 
+    internal var recordedScale = recordScale.normalizedScale()
     internal val contentOnlyCapture: Boolean = onDraw === DefaultOnDraw
 
     override val isCoordinatesDependent: Boolean = true
@@ -93,8 +94,8 @@ class LayerBackdrop internal constructor(
                 }
             }
             translate(-offset.x, -offset.y)
-            if (recordScale != 1f) {
-                scale(1f / recordScale, 1f / recordScale, Offset.Zero)
+            if (recordedScale != 1f) {
+                scale(1f / recordedScale, 1f / recordedScale, Offset.Zero)
             }
         }) {
             drawLayer(graphicsLayer)
@@ -104,3 +105,5 @@ class LayerBackdrop internal constructor(
     private fun obtainInverseLayerScope(): InverseLayerScope =
         inverseLayerScope?.apply { reset() } ?: InverseLayerScope().also { inverseLayerScope = it }
 }
+
+internal fun Float.normalizedScale(): Float = if (isNaN()) 1f else coerceIn(0.1f, 1f)

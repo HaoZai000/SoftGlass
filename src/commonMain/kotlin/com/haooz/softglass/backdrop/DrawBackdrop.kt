@@ -1,6 +1,9 @@
 package com.haooz.softglass.backdrop
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.ui.geometry.Offset
+import com.haooz.softglass.backdrop.backdrops.LayerBackdrop
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -17,6 +20,7 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.layer.CompositingStrategy
 import androidx.compose.ui.graphics.layer.GraphicsLayer
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.layout.LayoutCoordinates
@@ -24,6 +28,8 @@ import androidx.compose.ui.layout.Measurable
 import androidx.compose.ui.layout.MeasureResult
 import androidx.compose.ui.layout.MeasureScope
 import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.node.CompositionLocalConsumerModifierNode
+import androidx.compose.ui.node.currentValueOf
 import androidx.compose.ui.node.DrawModifierNode
 import androidx.compose.ui.node.GlobalPositionAwareModifierNode
 import androidx.compose.ui.node.LayoutModifierNode
@@ -54,6 +60,7 @@ import com.haooz.softglass.melt.LocalGlassMeltRegistry
 import com.haooz.softglass.melt.meltCornerRadiusPx
 import com.haooz.softglass.melt.nextGlassMeltToken
 import com.haooz.softglass.platform.isRenderEffectSupported
+import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
@@ -197,6 +204,9 @@ private class DrawBackdropElement(
     }
 }
 
+/** 仅同页面的玻璃和背景整体平移时开启，不影响跨窗口采样。 */
+val LocalGlassInTransit = compositionLocalOf { false }
+
 private class DrawBackdropNode(
     var backdrop: GlassBackdrop,
     var shapeProvider: ShapeProvider,
@@ -209,7 +219,7 @@ private class DrawBackdropNode(
     var pressLight: GlassPressLightState?,
     var ownsBinding: Boolean,
 ) : LayoutModifierNode, DrawModifierNode, GlobalPositionAwareModifierNode,
-    ObserverModifierNode, Modifier.Node() {
+    ObserverModifierNode, CompositionLocalConsumerModifierNode, Modifier.Node() {
     private val effectScope = object : GlassEffectScopeImpl() {
         override val shape: Shape get() = shapeProvider.innerShape
     }
@@ -219,6 +229,8 @@ private class DrawBackdropNode(
     private var clipPathW = Float.NaN
     private var clipPathH = Float.NaN
     private var layoutCoordinates: LayoutCoordinates? = null
+    private var lastSource: LayoutCoordinates? = null
+    private var lastDelta: Offset? = null
     private var lastWindowX = Float.NaN
     private var lastWindowY = Float.NaN
     private var lastSize = IntSize.Zero
@@ -361,6 +373,27 @@ private class DrawBackdropNode(
     override fun onGloballyPositioned(coordinates: LayoutCoordinates) {
         if (!coordinates.isAttached) return
         val layoutSize = coordinates.size
+        // 相同背景和按钮一起移动时，窗口坐标每帧都变，但采样位置、按钮间距没变。
+        // 平时也记录相对采样层的坐标，转场中允许 0.5px 浮点容差，避免缩放/拖动首帧反复重采样。
+        val source = (backdrop as? LayerBackdrop)?.layerCoordinates
+        val inTransit = currentValueOf(LocalGlassInTransit)
+        if (source != null && source.isAttached) {
+            val delta = runCatching { source.localPositionOf(coordinates) }.getOrNull()
+            val prevDelta = lastDelta
+            val sameDelta = delta != null && prevDelta != null &&
+                abs(delta.x - prevDelta.x) < 0.5f &&
+                abs(delta.y - prevDelta.y) < 0.5f
+            if (inTransit && coordinates === layoutCoordinates && layoutSize == lastSize &&
+                source === lastSource && sameDelta
+            ) {
+                return
+            }
+            lastSource = source
+            lastDelta = delta
+        } else {
+            lastSource = null
+            lastDelta = null
+        }
         if (meltBinding != null && layoutSize.width > 1 && layoutSize.height > 1) {
             val shapeRadius = shapeProvider.innerShape.meltCornerRadiusPx(
                 Size(layoutSize.width.toFloat(), layoutSize.height.toFloat()),
@@ -446,9 +479,20 @@ private class DrawBackdropNode(
         meltBinding?.entry?.updateRadius(useRadius)
         val effect = effectScope.renderEffect
         if (effect != null || effectScope.padding != 0f) {
-            obtainGraphicsLayer().renderEffect = effect
+            val layer = obtainGraphicsLayer()
+            // 带 RenderEffect 的玻璃节点启用 Offscreen 缓存：窗口其他区域动效重绘时复用
+            // 已算好的模糊+折射纹理，只有 recordLayer 重新采样时才重跑着色器。
+            layer.compositingStrategy = if (effect != null) {
+                CompositingStrategy.Offscreen
+            } else {
+                CompositingStrategy.Auto
+            }
+            layer.renderEffect = effect
         } else {
-            graphicsLayer?.renderEffect = null
+            graphicsLayer?.apply {
+                renderEffect = null
+                compositingStrategy = CompositingStrategy.Auto
+            }
         }
         padding = effectScope.padding
     }
@@ -525,6 +569,8 @@ private class DrawBackdropNode(
         }
         effectScope.reset()
         layoutCoordinates = null
+        lastSource = null
+        lastDelta = null
         clipPathCache = null
     }
 }
