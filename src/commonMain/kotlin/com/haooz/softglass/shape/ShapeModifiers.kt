@@ -164,6 +164,13 @@ fun Modifier.continuousBorder(
     if (size.isEmpty()) return@drawWithCache onDrawWithContent { drawContent() }
     val edge = shape.createOutline(size, layoutDirection, this).toPath()
     val bounds = Rect(0f, 0f, size.width, size.height)
+    // DstIn 只会在路径覆盖的片元上混合，描边外半侧不在填充片元里，清不掉；
+    // 用偶奇规则构造形状外部路径再 Clear，抗锯齿遮罩与原填充轮廓一致。
+    val outside = Path().apply {
+        fillType = PathFillType.EvenOdd
+        addRect(bounds)
+        addPath(edge)
+    }
     val layerPaint = Paint()
     onDrawWithContent {
         drawContent()
@@ -173,7 +180,7 @@ fun Modifier.continuousBorder(
         val canvas = drawContext.canvas
         canvas.saveLayer(bounds, layerPaint)
         drawPath(edge, ink, style = Stroke(stroke * 2f))
-        drawPath(edge, Color.Black, blendMode = BlendMode.DstIn)
+        drawPath(outside, Color.Black, blendMode = BlendMode.Clear)
         canvas.restore()
     }
 }
