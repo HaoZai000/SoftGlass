@@ -28,7 +28,7 @@ repositories {
 }
 
 dependencies {
-    implementation("com.github.HaoZai000.SoftGlass:softglass:0.1.12")
+    implementation("com.github.HaoZai000.SoftGlass:softglass:0.1.13")
 }
 ```
 

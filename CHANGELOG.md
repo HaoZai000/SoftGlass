@@ -2,6 +2,23 @@
 
 本项目的所有重要变更都会记录在这里。版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [0.1.13] - 2026-12-28
+
+### 新增
+
+- **任意连续圆角描边**：`Modifier.continuousBorder` 新增 `shape: ContinuousRoundedRectangle` 重载（含动态 `width` / `color` lambda 版本），圆形、胶囊与非对称四角均可沿与裁剪一致的 G2 轮廓描边，线宽完整落在形状内。
+
+### 性能
+
+- **离屏图层复用**：带 `RenderEffect` 的玻璃节点启用 `CompositingStrategy.Offscreen`，窗口其他区域重绘时直接复用已算好的模糊与折射纹理，仅在重新采样时运行着色器；不支持 `RenderEffect` 或卸载时复位为 `Auto`。
+- **整体平移跳过重采样**：`LocalGlassInTransit` 场景下玻璃节点与采样层同步平移且相对位置不变时，跳过无变化的采样与重定位。
+- **采样层录制健壮性**：`LayerBackdrop` 记录实际录制缩放（`normalizedScale`）并按它还原绘制，`layerBackdrop` 变更 `recordScale` 或录制失败后保留重录标记，`onDraw` 异常时正确恢复画布缩放。
+
+### 修复
+
+- **G2 描边圆角抗锯齿**：`continuousBorder` 改用离屏层 + `DstIn` 形状遮罩，圆角内外缘的覆盖率与形状填充一致，不再因 `clipPath` 硬裁切出现锯齿或轮廓不一致。
+- **节点状态与坐标防护**：detach 后跳过定位回调，`localPositionOf` 异常与非有限坐标直接忽略；`compositingStrategy` 与 `renderEffect` 同步清理。
+
 ## [0.1.12] - 2026-12-22
 
 ### 性能
