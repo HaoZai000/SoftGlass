@@ -12,11 +12,11 @@ import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Outline
+import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.addOutline
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -131,7 +131,7 @@ private fun Modifier.continuousShapeMask(
         }
     }
 
-/** 沿形状描边，内缩半个线宽。 */
+/** 沿形状内侧描边，线宽完整落在形状内。 */
 @Composable
 fun Modifier.continuousBorder(
     width: Dp,
@@ -163,15 +163,18 @@ fun Modifier.continuousBorder(
 ): Modifier = drawWithCache {
     if (size.isEmpty()) return@drawWithCache onDrawWithContent { drawContent() }
     val edge = shape.createOutline(size, layoutDirection, this).toPath()
+    val bounds = Rect(0f, 0f, size.width, size.height)
+    val layerPaint = Paint()
     onDrawWithContent {
         drawContent()
         val stroke = width().toPx()
         val ink = color()
         if (stroke <= 0f || ink.alpha <= 0f) return@onDrawWithContent
-        // 只保留沿原轮廓绘制的内半边，避免缩放路径改变转角曲率，或被封面盖住。
-        clipPath(edge) {
-            drawPath(edge, ink, style = Stroke(stroke * 2f))
-        }
+        val canvas = drawContext.canvas
+        canvas.saveLayer(bounds, layerPaint)
+        drawPath(edge, ink, style = Stroke(stroke * 2f))
+        drawPath(edge, Color.Black, blendMode = BlendMode.DstIn)
+        canvas.restore()
     }
 }
 

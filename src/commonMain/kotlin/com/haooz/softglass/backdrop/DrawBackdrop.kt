@@ -204,7 +204,6 @@ private class DrawBackdropElement(
     }
 }
 
-/** 仅同页面的玻璃和背景整体平移时开启，不影响跨窗口采样。 */
 val LocalGlassInTransit = compositionLocalOf { false }
 
 private class DrawBackdropNode(
@@ -371,14 +370,18 @@ private class DrawBackdropNode(
         drawContent()
     }
     override fun onGloballyPositioned(coordinates: LayoutCoordinates) {
-        if (!coordinates.isAttached) return
+        if (!coordinates.isAttached || !isAttached) return
         val layoutSize = coordinates.size
         // 相同背景和按钮一起移动时，窗口坐标每帧都变，但采样位置、按钮间距没变。
         // 平时也记录相对采样层的坐标，转场中允许 0.5px 浮点容差，避免缩放/拖动首帧反复重采样。
         val source = (backdrop as? LayerBackdrop)?.layerCoordinates
         val inTransit = currentValueOf(LocalGlassInTransit)
         if (source != null && source.isAttached) {
-            val delta = runCatching { source.localPositionOf(coordinates) }.getOrNull()
+            val delta = try {
+                source.localPositionOf(coordinates)
+            } catch (_: Exception) {
+                null
+            }?.takeIf { it.x.isFinite() && it.y.isFinite() }
             val prevDelta = lastDelta
             val sameDelta = delta != null && prevDelta != null &&
                 abs(delta.x - prevDelta.x) < 0.5f &&
@@ -455,7 +458,10 @@ private class DrawBackdropNode(
     }
     private fun updateEffects() {
         if (!isRenderEffectSupported()) {
-            graphicsLayer?.renderEffect = null
+            graphicsLayer?.apply {
+                renderEffect = null
+                compositingStrategy = CompositingStrategy.Auto
+            }
             padding = 0f
             return
         }
