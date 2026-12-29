@@ -60,6 +60,7 @@ import com.haooz.softglass.melt.LocalGlassMeltRegistry
 import com.haooz.softglass.melt.meltCornerRadiusPx
 import com.haooz.softglass.melt.nextGlassMeltToken
 import com.haooz.softglass.platform.isRenderEffectSupported
+import com.haooz.softglass.platform.isRuntimeShaderEffectSupported
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.max
@@ -296,7 +297,11 @@ private class DrawBackdropNode(
     override fun ContentDrawScope.draw() {
         backdrop.contentVersion
         if (effectScope.update(this)) observeEffects()
-        if (meltBinding == null && bud == null && pressLight == null) {
+        // Android 12 / 12L 能模糊，但没有负责融球、水滴和按压光轮廓的运行时着色器。
+        // 保留外扩采样，在合成时按控件轮廓裁掉多余的模糊区域。
+        if ((meltBinding == null && bud == null && pressLight == null) ||
+            !isRuntimeShaderEffectSupported()
+        ) {
             clipToOwnShape { drawCardContents() }
             return
         }
