@@ -1,8 +1,8 @@
 package com.haooz.softglass.backdrop.effects
 
-import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.TileMode
 import com.haooz.softglass.backdrop.GlassEffectScope
+import com.haooz.softglass.backdrop.GlassEffectScopeImpl
 import com.haooz.softglass.platform.isRenderEffectSupported
 
 /**
@@ -10,10 +10,11 @@ import com.haooz.softglass.platform.isRenderEffectSupported
  * 采样层紧贴面板时这些取样只能截到贴边的那一行像素，滚动时那一行逐帧换色，边缘就跟着跳。
  */
 fun GlassEffectScope.blur(radius: Float, edgeTreatment: TileMode = TileMode.Clamp) {
-    if (!isRenderEffectSupported() || radius <= 0f) return
+    if (!isRenderEffectSupported() || !radius.isFinite() || radius <= 0f) return
 
     if (radius > padding) padding = radius
 
-    val scaledRadius = radius * downsampleScale
-    renderEffect = BlurEffect(renderEffect, scaledRadius, scaledRadius, edgeTreatment)
+    when (this) {
+        is GlassEffectScopeImpl -> appendBlur(radius * downsampleScale, edgeTreatment)
+    }
 }

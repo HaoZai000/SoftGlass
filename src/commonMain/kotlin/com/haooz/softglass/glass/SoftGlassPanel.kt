@@ -1,53 +1,51 @@
 package com.haooz.softglass.glass
 
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
 import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.isFinite
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawOutline
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
-import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.IntSize
 import com.haooz.softglass.melt.GlassBudState
 import com.haooz.softglass.melt.GlassMeltBinding
-import com.haooz.softglass.melt.glassMeltGeometryInvalidator
-import com.haooz.softglass.melt.MeltRect
+import com.haooz.softglass.melt.glassMeltGeometry
 import com.haooz.softglass.melt.rememberGlassMeltBinding
 import com.haooz.softglass.platform.GlassBlend
 import com.haooz.softglass.platform.GlassShaderProgram
+import com.haooz.softglass.shape.Continuity
 import com.haooz.softglass.shape.G2CapsuleField
 import com.haooz.softglass.shape.G2CornerField
 import com.haooz.softglass.shape.G2FieldCache
-import kotlin.math.PI
-import kotlin.math.ceil
 import kotlin.math.cos
-import kotlin.math.max
+import kotlin.math.PI
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
-/** 普通静态玻璃与需要融球 / 液态折射的完整静态玻璃共用 builder，但编译成独立程序。 */
-internal enum class SoftGlassBodyProgram { PLAIN, FULL }
+/** 静态壁纸的着色器按实际需要的邻居槽数编译。程序源码共享，纹理绑定只在同一壁纸内共享。 */
+internal enum class SoftGlassBodyProgram(val capacity: Int) {
+    PLAIN(0), LIQUID_OR_DROPS(0), ONE(1), TWO(2), FULL(4);
 
-/**
- * 已编译程序及其上次灌入的 uniform 快照。
- *
- * 按采样源（[keyBackdrop]）和程序档位分槽：程序只由 SkSL 源码决定，尺寸与圆角是逐绘制 uniform，
- * 同一页面的同档面板共用一份程序。
- */
-private class SoftGlassProgramSlot(
-    val keyBackdrop: SoftGlassBackdrop,
-    val bodyProgram: SoftGlassBodyProgram,
-) {
-    val program: GlassShaderProgram = GlassShaderProgram(
-        when (bodyProgram) {
-            SoftGlassBodyProgram.PLAIN -> SOFT_GLASS_BODY_PLAIN_SHADER
-            SoftGlassBodyProgram.FULL -> SOFT_GLASS_BODY_SHADER
+    val source: String by lazy {
+        when (this) {
+            PLAIN -> SOFT_GLASS_BODY_PLAIN_SHADER
+            FULL -> SOFT_GLASS_BODY_SHADER
+            else -> buildBodyShader(capacity)
         }
-    )
+    }
+}
+
+internal class SoftGlassProgramSlot(bodyProgram: SoftGlassBodyProgram) {
+    val program = GlassShaderProgram(bodyProgram.source)
+    val capacity = bodyProgram.capacity
 
     /** 上一次灌入的样式；为 null 表示还没灌过整套 uniform。 */
     var appliedStyle: SoftGlassStyle? = null
+    var appliedDensity = Float.NaN
     var levelA = Int.MIN_VALUE
     var levelB = Int.MIN_VALUE
 
@@ -60,7 +58,7 @@ private class SoftGlassProgramSlot(
     var meltUniformsDefaulted = false
 
     /** 每个邻居槽上次灌入的 G2 几何数组引用。 */
-    val neighborGeometryRefs = arrayOfNulls<FloatArray>(4)
+    val neighborGeometryRefs = arrayOfNulls<FloatArray>(capacity)
 
     /** 邻居 / 水滴活动槽位掩码：只重置上一次真正用过的槽。 */
     var neighborInitialized = false
@@ -69,32 +67,13 @@ private class SoftGlassProgramSlot(
     var dropActiveMask = 0
 }
 
-/**
- * 按采样源共享已编译程序。
- *
- * 尺寸 / 圆角由 [applySizeAndRadius] 逐绘制写入，不参与分槽。分槽键取采样源的引用：
- * 每页只有一份采样源，跨页不覆盖 uniform，动画期间也不新增槽位。
- */
-private object SoftGlassPrograms {
-    private const val MAX_SLOTS = 8
-    private val slots = ArrayList<SoftGlassProgramSlot>(MAX_SLOTS)
-    private var unavailable = false
-    fun obtain(backdrop: SoftGlassBackdrop, bodyProgram: SoftGlassBodyProgram): SoftGlassProgramSlot? {
-        if (unavailable) return null
-        slots.firstOrNull { it.keyBackdrop === backdrop && it.bodyProgram == bodyProgram }?.let {
-            // 命中挪到末尾，等价 LRU，避免活跃页面被新页面挤掉
-            slots.remove(it)
-            slots.add(it)
-            return it
-        }
-        val slot = runCatching { SoftGlassProgramSlot(backdrop, bodyProgram) }
-            .onFailure { unavailable = true }
-            .getOrNull()
-            ?: return null
-        if (slots.size >= MAX_SLOTS) slots.removeAt(0)
-        slots.add(slot)
-        return slot
+// 含采样器的程序与壁纸一起释放。某一档编译失败时，仍可使用另一档。
+internal class SoftGlassPrograms {
+    private val slots = Array(SoftGlassBodyProgram.entries.size) { i ->
+        lazy { runCatching { SoftGlassProgramSlot(SoftGlassBodyProgram.entries[i]) }.getOrNull() }
     }
+
+    fun obtain(mode: SoftGlassBodyProgram): SoftGlassProgramSlot? = slots[mode.ordinal].value
 }
 
 /**
@@ -155,10 +134,7 @@ private fun Modifier.softGlassImpl(
     melt: GlassMeltBinding?,
     bud: GlassBudState?,
 ): Modifier {
-    val positioned = if (melt != null) {
-        onGloballyPositioned { melt.entry.onPositioned(it) }
-            .then(Modifier.glassMeltGeometryInvalidator(melt))
-    } else this
+    val positioned = if (melt != null) glassMeltGeometry(melt) else this
     return positioned.drawWithCache {
         val sizePx = IntSize(size.width.roundToInt(), size.height.roundToInt())
         val rawRadius = when {
@@ -166,12 +142,16 @@ private fun Modifier.softGlassImpl(
             radiusPx != null -> radiusPx
             else -> styleProvider().cornerRadius.value * density.density
         }
-        val glassRadius = rawRadius.coerceIn(0f, minOf(size.width, size.height) * 0.5f)
+        val glassRadius = if (rawRadius.isFinite()) rawRadius.coerceIn(0f, size.minDimension * 0.5f) else 0f
+        // 纹理尚未就绪或平台缺少着色器时，降级底色仍沿同一条 G2 边缘。
+        val fallback by lazy(LazyThreadSafetyMode.NONE) {
+            Continuity.Default.createRoundedRectangleOutline(size, glassRadius, glassRadius, glassRadius, glassRadius)
+        }
+        fun DrawScope.drawFallback() = drawOutline(fallback, Color.White.copy(alpha = 0.14f))
         val surfaceBackdrop = backdrop
         onDrawBehind {
             redraw()
             val style = styleProvider()
-            val texMap = texMapProvider()
 
             // 先读融球状态决定程序档位：普通静态卡不加载邻居 / 水滴 / 液态折射代码。
             val binding = melt
@@ -197,20 +177,29 @@ private fun Modifier.softGlassImpl(
                     )
                 }
             } else null
-            val bodyProgram = if (meltFrame == null && !style.liquidRefraction) {
-                SoftGlassBodyProgram.PLAIN
-            } else {
-                SoftGlassBodyProgram.FULL
+            val bodyProgram = when (meltFrame?.neighbors?.size ?: 0) {
+                0 -> if (meltFrame != null || style.liquidRefraction) SoftGlassBodyProgram.LIQUID_OR_DROPS
+                    else SoftGlassBodyProgram.PLAIN
+                1 -> SoftGlassBodyProgram.ONE
+                2 -> SoftGlassBodyProgram.TWO
+                else -> SoftGlassBodyProgram.FULL
             }
-            val slot = if (surfaceBackdrop != null && sizePx.width > 0) {
-                SoftGlassPrograms.obtain(surfaceBackdrop, bodyProgram)
+            val slot = if (surfaceBackdrop != null && surfaceBackdrop.levels.isNotEmpty() &&
+                sizePx.width > 0 && sizePx.height > 0
+            ) {
+                surfaceBackdrop.programs.obtain(bodyProgram)
             } else null
             if (slot == null || surfaceBackdrop == null) {
-                drawRect(Color.White.copy(alpha = 0.14f))
+                drawFallback()
+                return@onDrawBehind
+            }
+            val texMap = texMapProvider()
+            val o = origin()
+            if (!o.isFinite || texMap.size < 4 || (0..3).any { !texMap[it].isFinite() }) {
+                drawFallback()
                 return@onDrawBehind
             }
             val levels = surfaceBackdrop.levelPair(style.smallBlurRadius * texMap[0])
-            val o = origin()
 
             // 逐绘制写入：尺寸/圆角随动画变化不触发重编译；值不变时跳过重复写参
             if (slot.sizeWidth != sizePx.width.toFloat() ||
@@ -222,36 +211,32 @@ private fun Modifier.softGlassImpl(
                 slot.sizeHeight = sizePx.height.toFloat()
                 slot.sizeRadius = glassRadius
             }
-            if (slot.appliedStyle != style ||
-                slot.levelA != levels.a || slot.levelB != levels.b
-            ) {
-                val ok = runCatching {
-                    slot.program.applyBodyUniforms(
-                        backdrop = surfaceBackdrop,
-                        style = style,
-                        levelA = levels.a,
-                        levelB = levels.b,
-                        density = density.density,
-                        liquid = bodyProgram == SoftGlassBodyProgram.FULL,
-                    )
-                }.isSuccess
-                if (!ok) {
-                    drawRect(Color.White.copy(alpha = 0.14f))
+            // 色调和密度变化不会改变纹理；重绑采样器会在 Android 上反复创建 BitmapShader。
+            val levelsChanged = slot.levelA != levels.a || slot.levelB != levels.b
+            val styleChanged = slot.appliedStyle != style || slot.appliedDensity != density.density
+            if (levelsChanged || styleChanged) {
+                try {
+                    if (levelsChanged) {
+                        slot.program.applySamplingUniforms(surfaceBackdrop, levels.a, levels.b)
+                        slot.levelA = levels.a
+                        slot.levelB = levels.b
+                    }
+                    if (styleChanged) {
+                        slot.program.applyBodyUniforms(style, density.density, bodyProgram != SoftGlassBodyProgram.PLAIN)
+                        slot.appliedStyle = style
+                        slot.appliedDensity = density.density
+                    }
+                } catch (_: Exception) {
+                    // 半途失败的写入不能当作上一套有效参数。
+                    slot.appliedStyle = null
+                    slot.levelA = Int.MIN_VALUE
+                    drawFallback()
                     return@onDrawBehind
                 }
-                slot.appliedStyle = style
-                slot.levelA = levels.a
-                slot.levelB = levels.b
             }
 
-            val meltPad = if (meltFrame != null) {
-                var pad = budState?.paddingPx ?: 0f
-                binding?.let {
-                    pad = max(pad, it.registry.config.reach.value * density.density * 0.5f + 4f)
-                }
-                ceil(pad)
-            } else 0f
-            if (bodyProgram == SoftGlassBodyProgram.FULL &&
+            val bounds = meltFrame?.drawBounds(size)
+            if (bodyProgram != SoftGlassBodyProgram.PLAIN &&
                 (meltFrame != null || !slot.meltUniformsDefaulted)
             ) {
                 slot.program.applyMeltProgramUniforms(meltFrame, slot)
@@ -260,13 +245,18 @@ private fun Modifier.softGlassImpl(
             slot.program.setFloat4("uTexMap", texMap[0], texMap[1], texMap[2], texMap[3])
             slot.program.setFloat("uBlendT", levels.t)
             drawIntoCanvas { canvas ->
-                if (meltPad != 0f) {
+                if (bounds != null) {
                     canvas.save()
-                    canvas.translate(-meltPad, -meltPad)
-                    slot.program.setFloat2("uPanelCenter", meltPad + size.width * 0.5f, meltPad + size.height * 0.5f)
-                    slot.program.setFloat2("uOrigin", o.x - meltPad, o.y - meltPad)
-                    slot.program.draw(canvas, size.width + meltPad * 2f, size.height + meltPad * 2f, GlassBlend.NORMAL)
-                    canvas.restore()
+                    try {
+                        canvas.translate(bounds.left, bounds.top)
+                        slot.program.setFloat2(
+                            "uPanelCenter", size.width * 0.5f - bounds.left, size.height * 0.5f - bounds.top,
+                        )
+                        slot.program.setFloat2("uOrigin", o.x + bounds.left, o.y + bounds.top)
+                        slot.program.draw(canvas, bounds.width, bounds.height, GlassBlend.NORMAL)
+                    } finally {
+                        canvas.restore()
+                    }
                 } else {
                     slot.program.setFloat2("uPanelCenter", size.width * 0.5f, size.height * 0.5f)
                     slot.program.setFloat2("uOrigin", o.x, o.y)
@@ -319,7 +309,7 @@ private fun GlassShaderProgram.applyMeltProgramUniforms(
     slot: SoftGlassProgramSlot,
 ) {
     val neighbors = frame?.neighbors
-    val count = (neighbors?.size ?: 0).coerceAtMost(4)
+    val count = (neighbors?.size ?: 0).coerceAtMost(slot.capacity)
     setFloat("uMeltCount", count.toFloat())
     setFloat4(
         "uSelfXform",
@@ -332,7 +322,7 @@ private fun GlassShaderProgram.applyMeltProgramUniforms(
     if (!slot.neighborInitialized || activeMask != 0 || slot.neighborActiveMask != 0) {
         val prevMask = slot.neighborActiveMask
         val initialized = slot.neighborInitialized
-        for (i in 0 until 4) {
+        for (i in 0 until slot.capacity) {
             val n = neighbors?.getOrNull(i)
             if (i < count && n != null) {
                 setFloat4(meltBoxUniformNames[i], n.centerX, n.centerY, n.halfWidth, n.halfHeight)
@@ -341,7 +331,7 @@ private fun GlassShaderProgram.applyMeltProgramUniforms(
                     n.cornerRadius.coerceAtLeast(0f),
                     n.softness.coerceAtLeast(1e-3f),
                     if (n.above) 1f else 0f,
-                    0f,
+                    n.engagement,
                 )
                 setFloat4(meltXformUniformNames[i], n.scaleX, n.scaleY, n.distScale, 0f)
                 val g = n.geometry
@@ -396,7 +386,7 @@ private fun GlassShaderProgram.applyMeltProgramUniforms(
         slot.dropInitialized = true
         slot.dropActiveMask = dropMask
     }
-    setFloat("uMeltFade", frame?.fadePx ?: 0f)
+    if (slot.capacity > 0) setFloat("uMeltFade", frame?.fadePx ?: 0f)
 }
 
 /**
@@ -429,6 +419,7 @@ private fun GlassShaderProgram.applySamplingUniforms(
 ) {
     val levels = backdrop.levels
     val baseWidth = levels[0].width.toFloat().coerceAtLeast(1f)
+    val baseHeight = levels[0].height.toFloat().coerceAtLeast(1f)
     val a = levels[levelA.coerceIn(0, levels.lastIndex)]
     val b = levels[levelB.coerceIn(0, levels.lastIndex)]
     val coarse = levels.last()
@@ -438,21 +429,17 @@ private fun GlassShaderProgram.applySamplingUniforms(
     setFloat2("uTexSizeA", a.width.toFloat(), a.height.toFloat())
     setFloat2("uTexSizeB", b.width.toFloat(), b.height.toFloat())
     setFloat2("uTexSizeCoarse", coarse.width.toFloat(), coarse.height.toFloat())
-    setFloat("uLevelScaleA", a.width / baseWidth)
-    setFloat("uLevelScaleB", b.width / baseWidth)
-    setFloat("uLevelScaleCoarse", coarse.width / baseWidth)
+    setFloat2("uLevelScaleA", a.width / baseWidth, a.height / baseHeight)
+    setFloat2("uLevelScaleB", b.width / baseWidth, b.height / baseHeight)
+    setFloat2("uLevelScaleCoarse", coarse.width / baseWidth, coarse.height / baseHeight)
 }
 
 private fun GlassShaderProgram.applyBodyUniforms(
-    backdrop: SoftGlassBackdrop,
     style: SoftGlassStyle,
-    levelA: Int,
-    levelB: Int,
     density: Float,
     liquid: Boolean,
 ) {
     applyStyleUniforms(style)
-    applySamplingUniforms(backdrop, levelA, levelB)
     val refractionScale = style.refractionScale.coerceAtLeast(0f)
     setFloat("uEdgePow", style.edgePow.coerceAtLeast(0.05f))
     setFloat("uThicknessPx", style.thickness * refractionScale)
@@ -461,7 +448,7 @@ private fun GlassShaderProgram.applyBodyUniforms(
         // 液态玻璃只替换折射位移场；lens 以 dp 计，按 density 换算 px，带高封顶在 inner 边界内
         val lens = style.liquidLens
         val liquidOn = style.liquidRefraction && refractionScale > 0f
-        val liquidInnerX = liquidBandLimitRatio(style.edgePow)
+        val liquidInnerX = if (liquidOn) liquidBandLimitRatio(style.edgePow) else 0f
         val liquidHeight = (lens.refractionHeight.value * density)
             .coerceAtMost(liquidInnerX * style.edgeWidth)
             .coerceAtLeast(1f)

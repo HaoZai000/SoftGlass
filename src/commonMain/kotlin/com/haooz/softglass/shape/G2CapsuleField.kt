@@ -3,7 +3,6 @@ package com.haooz.softglass.shape
 import androidx.compose.runtime.Immutable
 import kotlin.math.hypot
 import kotlin.math.max
-import kotlin.math.min
 
 /**
  * 胶囊端头的精确几何（px），参数取自 [G2Continuity.createHorizontalCapsulePathSegments]。
@@ -84,6 +83,11 @@ class G2CapsuleGeometry(
     }
 
     private fun signed(ax: Double, bx: Double, iterations: Int): Pair<Double, Pair<Double, Double>> {
+        if (edgeX == 0.0 && ax <= 0.0) {
+            val d = hypot(ax, bx)
+            val scale = 1.0 / max(d, 1e-9)
+            return d - radius to (ax * scale to bx * scale)
+        }
         var best = Double.MAX_VALUE
         var bqx = 0.0
         var bqy = 0.0
@@ -114,15 +118,17 @@ class G2CapsuleGeometry(
         }
 
         val rr = max(hypot(ax, bx), 1e-9)
-        val inSpan = (arcStart.x * bx - arcStart.y * ax) >= 0.0 &&
+        val inSpan = rr > 1e-9 && (arcStart.x * bx - arcStart.y * ax) >= 0.0 &&
             (ax * arcEnd.y - bx * arcEnd.x) >= 0.0
         if (inSpan) {
             offer(ax / rr * radius, bx / rr * radius, ax / rr, bx / rr)
         } else {
             val toStart = hypot(ax - arcStart.x, bx - arcStart.y)
             val toEnd = hypot(ax - arcEnd.x, bx - arcEnd.y)
-            if (toStart <= toEnd) offer(arcStart.x, arcStart.y, ax / rr, bx / rr)
-            else offer(arcEnd.x, arcEnd.y, ax / rr, bx / rr)
+            if (toStart <= toEnd) {
+                val r = max(radius, 1e-9)
+                offer(arcStart.x, arcStart.y, arcStart.x / r, arcStart.y / r)
+            } else offer(arcEnd.x, arcEnd.y, -1.0, 0.0)
         }
 
         val s = (ax - bqx) * nqx + (bx - bqy) * nqy
@@ -190,10 +196,10 @@ object G2CapsuleField {
         val halfLong = if (vertical) halfH else halfW
         val r = if (vertical) halfW else halfH
         val cap = continuity.capsuleProfile
-        val ratio = if (r > 0.0) ((halfLong / r - 1.0) / cap.extendedFraction).coerceIn(0.0, 1.0) else 0.0
+        val ratio = cap.fitFraction(halfLong, r)
         val extFrac = cap.extendedFraction * ratio
         // 肩部收在圆弧自身曲率上，与 createHorizontalCapsulePathSegments 一致
-        val bez = G2Profile(extFrac, cap.arcFraction, cap.bezierCurvatureScale, 1.0).baseBezier
+        val bez = continuity.capsuleShoulder(extFrac)
 
         // 剖面系 (X 沿边、Y 自边向内) → 端心折叠系 (x 指向内部, y = 1 - Y)
         fun map(p: Point) = Point(-p.x * r, (1.0 - p.y) * r)
@@ -220,27 +226,29 @@ float capsuleEndSdP(float2 q, float capR, float capEdge, float4 capBez, float2 c
     // 直边 y = r
     g2Offer(q, float2(max(q.x, capEdge), r), float2(0.0, 1.0), best, bq, bn);
 
-    // 肩部贝塞尔：(capEdge, r) → capA
-    float2 hit;
-    float2 tan;
-    g2CubicHit(q, float2(capEdge, r), capBez.xy, capBez.zw, capA, hit, tan);
-    g2Offer(q, hit, float2(tan.y, -tan.x) / max(length(tan), 1e-6), best, bq, bn);
-
     // 端点圆弧：capA → (-r, 0)，圆心在端心
     float rr = max(length(q), 1e-6);
     float2 ae = float2(-r, 0.0);
-    bool inSpan = (capA.x * q.y - capA.y * q.x) >= 0.0 &&
+    bool inSpan = rr > 1e-6 && (capA.x * q.y - capA.y * q.x) >= 0.0 &&
         (q.x * ae.y - q.y * ae.x) >= 0.0;
     if (inSpan) {
         g2Offer(q, q / rr * r, q / rr, best, bq, bn);
     } else if (length(q - capA) <= length(q - ae)) {
-        g2Offer(q, capA, q / rr, best, bq, bn);
+        g2Offer(q, capA, capA / max(r, 1e-6), best, bq, bn);
     } else {
-        g2Offer(q, ae, q / rr, best, bq, bn);
+        g2Offer(q, ae, float2(-1.0, 0.0), best, bq, bn);
+    }
+
+    float2 hit;
+    float2 tan;
+    // 肩部贝塞尔：(capEdge, r) → capA
+    if (g2CanImprove(q, float2(capEdge, r), capBez.xy, capBez.zw, capA, best)) {
+        g2CubicHit(q, float2(capEdge, r), capBez.xy, capBez.zw, capA, hit, tan);
+        g2Offer(q, hit, float2(tan.y, -tan.x) / max(length(tan), 1e-6), best, bq, bn);
     }
 
     nrm = bn;
-    return dot(q - bq, bn) < 0.0 ? -best : best;
+    return (dot(q - bq, bn) < 0.0 ? -1.0 : 1.0) * sqrt(best);
 }
 
 float capsuleEndSd(float2 q, out float2 nrm) {

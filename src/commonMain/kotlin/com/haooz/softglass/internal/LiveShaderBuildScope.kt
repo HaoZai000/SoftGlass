@@ -13,10 +13,9 @@ internal enum class LiveShaderVariant(val neighborSlots: Int) {
     SELF_LIGHT(0),
     /** 只有水滴链、没有邻居：不声明任何邻居 uniform / 并集代码。 */
     DROPS(0),
-    /** 低邻居数特化值；标准效果链 1～2 个邻居走 [MELT_2]，3 个及以上走 [MELT_4]。 */
+    /** 单邻居与双邻居分别编译，常见的成对按钮只携带一个槽位。 */
     MELT_1(1),
     MELT_2(2),
-    MELT_3(3),
     /** 四个邻居完整版本。 */
     MELT_4(4),
 }
@@ -33,8 +32,8 @@ internal object LiveShaderBuildScope {
     var meltFrame: GlassMeltUniforms? = null
         private set
 
-    /** 融球节点的实例令牌：>0 时 shader 缓存键加后缀，uniform 互不覆盖。 */
-    var instanceToken: Long = 0L
+    /** 只有注册到组内的节点才需要向邻居提供材质快照。 */
+    var shareAppearance: Boolean = false
         private set
 
     /** 当前目标程序；决定 applySoftGlass 写哪一组 uniform。 */
@@ -67,20 +66,20 @@ internal object LiveShaderBuildScope {
         }
     }
 
-    inline fun <R> withMelt(frame: GlassMeltUniforms?, token: Long, block: () -> R): R {
+    inline fun <R> withMelt(frame: GlassMeltUniforms?, share: Boolean, block: () -> R): R {
         val previousFrame = meltFrame
-        val previousToken = instanceToken
+        val previousShare = shareAppearance
         val previousRadius = appliedRadius
         val previousAppearance = appliedAppearance
         meltFrame = frame
-        instanceToken = if (frame != null) token else 0L
+        shareAppearance = share
         appliedRadius = Float.NaN
         appliedAppearance = null
         try {
             return block()
         } finally {
             meltFrame = previousFrame
-            instanceToken = previousToken
+            shareAppearance = previousShare
             appliedRadius = previousRadius
             appliedAppearance = previousAppearance
         }
@@ -95,7 +94,4 @@ internal object LiveShaderBuildScope {
             shaderVariant = previous
         }
     }
-
-    /** 融球节点各自一份 shader 实例，避免同尺寸节点的邻居 uniform 互相覆盖。 */
-    fun scopedKey(key: String): String = if (instanceToken == 0L) key else "$key#${instanceToken}"
 }

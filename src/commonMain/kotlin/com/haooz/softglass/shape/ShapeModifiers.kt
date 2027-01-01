@@ -3,21 +3,21 @@ package com.haooz.softglass.shape
 import androidx.compose.foundation.background
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.addOutline
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathFillType
-import androidx.compose.ui.graphics.addOutline
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
@@ -99,16 +99,16 @@ fun Modifier.continuousSurface(
     return continuousShapeMask(shape, color)
 }
 
-/** G2 连续曲率圆角裁剪遮罩：离屏层 + 反相路径 Clear */
+/** 反相路径只清一次外沿，避免 HWUI 为复杂的 clipPath 逐帧创建软件遮罩。 */
 @Composable
 private fun Modifier.continuousShapeMask(
     shape: ContinuousRoundedRectangle,
-    backgroundColor: Color? = null,
+    backgroundColor: Color,
 ): Modifier = graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
     .drawWithCache {
         val outline = shape.createOutline(size, layoutDirection, this)
         val path = when (outline) {
-            is Outline.Generic -> Path().apply { addOutline(outline) }
+            is Outline.Generic -> outline.path
             is Outline.Rounded -> Path().apply { addRoundRect(outline.roundRect) }
             is Outline.Rectangle -> null
         }
@@ -120,14 +120,10 @@ private fun Modifier.continuousShapeMask(
             }
         }
         onDrawWithContent {
-            if (path == null || outside == null) {
-                if (backgroundColor != null) drawRect(backgroundColor)
-                drawContent()
-            } else {
-                if (backgroundColor != null) drawPath(path, backgroundColor)
-                drawContent()
-                drawPath(outside, Color.Black, blendMode = BlendMode.Clear)
-            }
+            // 填充和子内容一起做一次抗锯齿。先画同一轮廓再清外沿会把边缘覆盖率平方。
+            drawRect(backgroundColor)
+            drawContent()
+            if (outside != null) drawPath(outside, Color.Black, blendMode = BlendMode.Clear)
         }
     }
 

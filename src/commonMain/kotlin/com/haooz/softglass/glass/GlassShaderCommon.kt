@@ -40,6 +40,12 @@ float glassG2Sd(float2 p, float2 halfSize, float reach,
         float capsule, float capEdge, float4 capBez, float2 capA, float capR, float capAxis,
         out float2 nrm) {
     if (capsule > 0.5) {
+        // 正方形胶囊的 Path 就是整圆。端点和圆心都无需解肩部贝塞尔。
+        if (halfSize.x == halfSize.y) {
+            float r = length(p);
+            nrm = p / max(r, 1e-6);
+            return r - halfSize.x;
+        }
         bool vert = capAxis > 0.5;
         float2 ps = vert ? p.yx : p;
         float2 hs = vert ? halfSize.yx : halfSize;
@@ -61,11 +67,13 @@ float glassG2Sd(float2 p, float2 halfSize, float reach,
         return sd;
     }
     float2 ab = halfSize - abs(p);
-    if (ab.x > ext.x + reach) {
+    // 直边上的垂足可用，且角部到像素的横向距离已大于到直边的距离。
+    // 只在靠近角肩时求最近点；倒角带之外沿用原来的距离上限。
+    if (ab.x > ext.x + clamp(ab.y, 0.0, reach)) {
         nrm = float2(0.0, p.y < 0.0 ? -1.0 : 1.0);
         return -ab.y;
     }
-    if (ab.y > ext.y + reach) {
+    if (ab.y > ext.y + clamp(ab.x, 0.0, reach)) {
         nrm = float2(p.x < 0.0 ? -1.0 : 1.0, 0.0);
         return -ab.x;
     }
@@ -82,10 +90,12 @@ float glassSd(float2 p, float2 halfSize, float reach, out float2 nrm) {
 }
 """
 
+internal enum class MeltPass { LIVE, WALLPAPER, SHADOW }
+
 /**
  * 融球（metaball）：自身形状、水滴链与邻居玻璃的 SDF 做 smooth-min 并集。
  *
- * `glassMelt` 是经典多项式 smooth-min：两场距离相等处最多外鼓 `k / 4`，间隙小于 `k` 时成桥。
+ * `glassMelt` 是经典多项式 smooth-min：两场距离相等处最多外鼓 `k / 4`，间隙小于 `k / 2` 时成桥。
  * 并集场直接喂给倒角带、法线、折射与方向光，所以桥面高光是连续的，不是两块玻璃拼在一起。
  *
  * 邻居用和它自己完全同一套 G2 几何参数（uNearA..G 每组 28 个 float），不用圆角矩形近似：
@@ -93,7 +103,7 @@ float glassSd(float2 p, float2 halfSize, float reach, out float2 nrm) {
  * 邻居的 G2 场只在它真能影响并集的像素上求值（先用便宜的 round-box 场做早退判断）。
  * 所有数组都摊平成一维 uniform：两端 RuntimeShader 的按名灌参都不支持数组元素名。
  */
-internal fun buildGlassMeltShader(maxNeighbors: Int): String {
+internal fun buildGlassMeltShader(maxNeighbors: Int, pass: MeltPass = MeltPass.LIVE): String {
     require(maxNeighbors in 0..4)
     val comps = arrayOf("x", "y", "z", "w")
     return buildString {
@@ -117,20 +127,22 @@ internal fun buildGlassMeltShader(maxNeighbors: Int): String {
         appendLine("uniform float  uDropCount;")
         for (i in 0 until 4) appendLine("uniform float4 uDrop$i;")
         for (i in 0 until 4) appendLine("uniform float4 uDropR$i;")
-        appendLine("uniform float  uMeltFade;")
-        appendLine("uniform float  uMeltBleed;")
-        appendLine("// 1 = 所有邻居外观与自身一致：直接读自身材质，跳过多路加权混合（结果逐项相等）。")
-        appendLine("uniform float  uMeltLookSame;")
-        for (letter in listOf("A", "B", "C", "D", "E", "G")) {
-            for (i in 0 until maxNeighbors) {
-                appendLine("uniform float4 uApp$letter$i;")
+        if (pass != MeltPass.SHADOW) appendLine("uniform float  uMeltFade;")
+        if (pass == MeltPass.LIVE) {
+            appendLine("uniform float  uMeltBleed;")
+            appendLine("// 1 = 所有邻居外观与自身一致：直接读自身材质，跳过多路加权混合（结果逐项相等）。")
+            appendLine("uniform float  uMeltLookSame;")
+            for (letter in listOf("A", "B", "C", "D", "E", "G")) {
+                for (i in 0 until maxNeighbors) {
+                    appendLine("uniform float4 uApp$letter$i;")
+                }
             }
+            for (i in 0 until maxNeighbors) appendLine("uniform float4 uAppL$i;")
+            appendLine("uniform float4 uSelfLightA;")
+            appendLine("uniform float4 uSelfLightB;")
+            for (i in 0 until maxNeighbors) appendLine("uniform float4 uLightA$i;")
+            for (i in 0 until maxNeighbors) appendLine("uniform float4 uLightB$i;")
         }
-        for (i in 0 until maxNeighbors) appendLine("uniform float4 uAppL$i;")
-        appendLine("uniform float4 uSelfLightA;")
-        appendLine("uniform float4 uSelfLightB;")
-        for (i in 0 until maxNeighbors) appendLine("uniform float4 uLightA$i;")
-        for (i in 0 until maxNeighbors) appendLine("uniform float4 uLightB$i;")
         append(
             """
 // 经典 smooth-min。k 是桥的软度：越大融合越早、颈部越粗；两场距离相等处最多外鼓 k/4
@@ -139,10 +151,10 @@ float glassMelt(float a, float b, float k) {
     return mix(a, b, h) - k * h * (1.0 - h);
 }
 
-float glassRoundBox(float2 p, float2 halfSize, float radius) {
-    float r = min(max(radius, 0.0), min(halfSize.x, halfSize.y));
-    float2 q = abs(p) - halfSize + r;
-    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+// 邻居局部包围盒的距离下界，和精确场使用同一组轴缩放与距离单位。
+float glassNeighborBound(float2 p, float4 box, float4 xf) {
+    float2 q = abs(p - box.xy) / max(abs(xf.xy), float2(1e-3)) - box.zw;
+    return max(q.x, q.y) * max(xf.z, 1e-3);
 }
 
 float glassMeltStep(float sdA, float2 nA, float sdB, float2 nB, float k, out float2 nrm) {
@@ -171,24 +183,17 @@ float glassNeighborSd(float2 P, float4 box, float4 shape, float4 xf,
     return sd * D;
 }
 
-// 水滴到点 p 的局部系距离与梯度：uDropR.xy 不等时是椭圆，相等时退化成圆。
-float glassDropSd(float2 p, float4 drop, float4 radii, out float2 nrm) {
-    float2 r = max(radii.xy, float2(1e-3));
-    float2 q = p - drop.xy;
-    nrm = normalize(q / (r * r) + float2(1e-5));
-    return (length(q / r) - 1.0) * min(r.x, r.y);
-}
-
-// 单颗水滴与当前并集场的 smooth-min
+// 在单位圆里做距离下界判断。非等比拉伸时，直接用长半轴加软度会误删椭圆端点。
 float glassMeltDrop(float2 p, float sd, inout float2 nrm, float4 drop, float4 radii) {
     float k = max(drop.w, 1e-3);
     float2 r = max(radii.xy, float2(1e-3));
-    float2 q = p - drop.xy;
-    float thresh = sd + k + max(r.x, r.y);
+    float2 q = (p - drop.xy) / r;
+    float minor = min(r.x, r.y);
+    float thresh = 1.0 + (sd + k) / minor;
     if (thresh <= 0.0 || dot(q, q) >= thresh * thresh) { return sd; }
-    float2 nd;
-    float d = glassDropSd(p, drop, radii, nd);
+    float d = (length(q) - 1.0) * minor;
     if (d - sd >= k) { return sd; }
+    float2 nd = normalize(q / r + float2(1e-5));
     float2 n;
     float outSd = glassMeltStep(d, nd, sd, nrm, k, n);
     nrm = n;
@@ -205,15 +210,15 @@ float glassMeltSelf(float2 p, float2 halfSize, float reach, out float2 nrm) {
     return sd;
 }
 
-// 融球归属权重：对数距离差 → softmax 权重。
-float glassMeltOwnership(float diff, float k) {
-    float tau = clamp(0.39 * k, 3.6, 10.0);
-    return exp(clamp(diff / tau, -8.0, 8.0));
-}
-
-float glassMeltLightOwnership(float diff, float k) {
-    float tau = clamp(0.75 * k, 18.0, 36.0);
-    return exp(clamp(diff / tau, -8.0, 8.0));
+"""
+        )
+        if (pass == MeltPass.SHADOW) return@buildString
+        append(
+            """
+// 混色在远端连续衰减到零，包围盒剔除前已没有贡献。
+float glassMeltOwnership(float diff, float tau) {
+    float t = diff / tau;
+    return exp(clamp(t, -6.0, 8.0)) * smoothstep(-6.0, -4.0, t);
 }
 
 // 自身（含水滴，局部系）转成 root 像素系的场与梯度。
@@ -241,31 +246,32 @@ float glassMeltSelfW(float2 p, float2 halfSize, float2 S, float D, float reach, 
         for (i in 0 until 4) appendLine("    float w$i = 0.0;")
         for (i in 0 until 4) appendLine("    float lw$i = 0.0;")
         val lightSum = (listOf("uSelfLightA.w") + (0 until maxNeighbors).map { "uLightA${it}.w" }).joinToString(" + ")
-        appendLine("    bool lightsActive = $lightSum > 0.0001;")
+        if (pass == MeltPass.LIVE) appendLine("    bool lightsActive = $lightSum > 0.0001;")
         for (i in 0 until maxNeighbors) {
             appendLine("    if (uMeltCount > ${i}.5) {")
             appendLine("        float k = max(uMeltShape$i.y, 1e-3);")
-            appendLine("        float rough = glassRoundBox(P - uMeltBox$i.xy, uMeltBox$i.zw * max(abs(uMeltXform$i.xy), float2(1e-3)) + 1.0, 0.0);")
-            appendLine("        bool nearField = rough - sdW < max(k, uMeltFade) + 12.0;")
-            appendLine("        float2 lightDelta = p - uLightA$i.xy;")
-            appendLine("        bool lightNear = lightsActive && uLightA$i.w > 0.0001 && uLightA$i.z > 0.0001 &&")
-            appendLine("            dot(lightDelta, lightDelta) < uLightA$i.z * uLightA$i.z;")
-            appendLine("        if (nearField || lightNear) {")
+            appendLine("        float rough = glassNeighborBound(P, uMeltBox$i, uMeltXform$i);")
+            if (pass == MeltPass.LIVE) {
+                appendLine("        float colorTau = uMeltLookSame > 0.5 ? 0.0 : clamp(0.39 * k, 3.6, 10.0);")
+                appendLine("        float lightTau = lightsActive ? clamp(0.75 * k, 18.0, 36.0) : 0.0;")
+                appendLine("        float extent = max(max(k, uMeltFade), 6.0 * max(colorTau, lightTau));")
+            } else {
+                appendLine("        float extent = max(k, uMeltFade);")
+            }
+            appendLine("        if (rough - selfSd < extent) {")
             appendLine("            float2 nn = float2(0.0); float2 n = float2(0.0);")
             appendLine("            float d = glassNeighborSd(P, uMeltBox$i, uMeltShape$i, uMeltXform$i,")
             appendLine("                uNearA$i, uNearB$i, uNearC$i, uNearD$i, uNearE$i, uNearF$i, uNearG$i, reach, nn);")
             appendLine("            float diff = selfSd - d;")
-            appendLine("            if (lightsActive) lw$i = glassMeltLightOwnership(diff, k);")
+            if (pass == MeltPass.LIVE) {
+                appendLine("            if (lightsActive) lw$i = uMeltShape$i.w * glassMeltOwnership(diff, lightTau);")
+                appendLine("            if (uMeltLookSame < 0.5) w$i = uMeltShape$i.w * glassMeltOwnership(diff, colorTau);")
+            }
             appendLine("            nearSide.${comps[i]} = diff;")
-            appendLine("            if (nearField) {")
-            appendLine("                w$i = glassMeltOwnership(diff, k);")
-            appendLine("                sdW = glassMeltStep(d, nn, sdW, nW, k, n);")
-            appendLine("                nW = n;")
-            appendLine("            }")
+            appendLine("            sdW = glassMeltStep(d, nn, sdW, nW, k, n);")
+            appendLine("            nW = n;")
             appendLine("        } else {")
-            appendLine("            // 离带很远：round-box 上界已保证 cover 恒为 1，直接记哨兵，cover 里不再重算包围盒/邻居场。")
             appendLine("            nearSide.${comps[i]} = -1e25;")
-            appendLine("            if (lightsActive) lw$i = glassMeltLightOwnership(selfSd - rough, k);")
             appendLine("        }")
             appendLine("    }")
         }
@@ -280,6 +286,16 @@ float glassMeltSelfW(float2 p, float2 halfSize, float2 S, float D, float reach, 
         appendLine()
         append(
             """
+// 颈部两侧法线相抵时，smooth-min 的场值低估了到外轮廓的距离。
+// 仅在梯度变短的区域将覆盖率过渡到一像素抗锯齿，避免在桥面内部漏出背景。
+float glassMeltAlpha(float alpha, float sd, float2 nrm) {
+    if (alpha >= 1.0) { return alpha; }
+    float D = max(uSelfXform.z, 1e-3);
+    float2 gradient = nrm * D / max(abs(uSelfXform.xy), float2(1e-3));
+    float edge = smoothstep(0.0, 1.0, -sd * D);
+    return mix(max(edge, alpha), alpha, smoothstep(0.0, 1.0, dot(gradient, gradient)));
+}
+
 // 单个邻居的分界系数（root 像素系）
 float glassCoverTerm(float4 shape, float fade, float baseAlpha, float side) {
     if (side < -1e24) { return 1.0; }
@@ -301,11 +317,22 @@ float glassMeltCover(float2 p, float reach, float baseAlpha, float selfSdW, floa
         }
         appendLine("    return cover;")
         appendLine("}")
+        // 相邻面板局部 y 方向的渐变在分界处会从 1 跳回 0，按同一距离差在接触带内过渡。
+        appendLine("float glassMeltBottom(float2 p, float4 side, float weight) {")
+        for (i in 0 until maxNeighbors) {
+            appendLine("    if (uMeltCount > ${i}.5 && side.${comps[i]} > -uMeltShape$i.y) {")
+            appendLine("        float halfY = uMeltBox$i.w * uMeltXform$i.y;")
+            appendLine("        float y = p.y * uSelfXform.y - uMeltBox$i.y;")
+            appendLine("        float t = smoothstep(-halfY, halfY, y);")
+            appendLine("        float k = max(uMeltShape$i.y, 1e-3);")
+            appendLine("        weight = mix(weight, t * t, smoothstep(-k, k, side.${comps[i]}));")
+            appendLine("    }")
+        }
+        appendLine("    return weight;")
+        appendLine("}")
     }
 }
 
-/** 通用四邻居超集；运行时可按实际邻居数用 [buildGlassMeltShader] 取更小的专用版本。 */
-internal val GLASS_MELT: String = buildGlassMeltShader(4)
 /** 液态玻璃折射位移场：沿外法线向内采样 */
 internal val GLASS_LIQUID = """
 uniform float4 uLiquid0;

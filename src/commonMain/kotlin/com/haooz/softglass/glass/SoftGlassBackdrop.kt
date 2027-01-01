@@ -21,6 +21,7 @@ data class SoftGlassBackdrop(
     val meanLuma: Float,
 ) {
     val levelCount: Int get() = levels.size
+    internal val programs = SoftGlassPrograms()
 }
 
 private const val BASE_MAX_EDGE = 1024
@@ -36,7 +37,7 @@ private const val LEVEL1_SIGMA = 3f
  * 金字塔烘焙的可选本地加速钩子。
  *
  * 由宿主在启动时注入（例如 Android 侧用 Rust/JNI 实现）。输入第 0 级像素与尺寸，
- * 返回 [levelCount] 级像素（含第 0 级）；返回 null 或长度不符时必须回退内置实现。
+ * 返回第 1 级至最后一级（第 0 级由调用方持有）。失败、级数或像素数不正确时回退内置实现。
  * 返回值必须与 [buildPyramidKotlin] 逐像素一致，否则玻璃外观会漂移。
  */
 object SoftGlassBackdropAccelerator {
@@ -53,38 +54,55 @@ fun prepareSoftGlassBackdrop(wallpaper: ImageBitmap): SoftGlassBackdrop? {
         val base = scaleToMaxEdge(wallpaper.asSoftwareBitmap(), BASE_MAX_EDGE)
         val basePixels = base.toPixelMap().buffer
 
-        val accelerated = SoftGlassBackdropAccelerator.pyramidBuilder
-            ?.invoke(basePixels, base.width, base.height, LEVEL_COUNT, LEVEL_BLUR_RADIUS)
-            ?.takeIf { it.size == LEVEL_COUNT - 1 }
-            ?.let { arrayOf(basePixels, *it) }
-
-        val pyramid = accelerated ?: buildPyramidKotlin(basePixels, base.width, base.height)
-        if (SoftGlassBackdropAccelerator.verify) {
-            if (accelerated == null) {
-                println("SoftGlassPyramid fallback")
-            } else {
-                val reference = buildPyramidKotlin(basePixels, base.width, base.height)
-                var same = true
-                for (i in 0 until LEVEL_COUNT) {
-                    if (!accelerated[i].contentEquals(reference[i])) {
-                        same = false
-                        println("SoftGlassPyramid mismatch at level $i")
-                    }
+        val accelerated = SoftGlassBackdropAccelerator.pyramidBuilder?.let { build ->
+            runCatching { build(basePixels, base.width, base.height, LEVEL_COUNT, LEVEL_BLUR_RADIUS) }
+                .getOrNull()
+                ?.takeIf { it.hasExpectedDimensions(base.width, base.height) }
+                ?.let { arrayOf(basePixels, *it) }
+        }
+        val verify = SoftGlassBackdropAccelerator.verify
+        val pyramid = if (accelerated != null && !verify) {
+            accelerated
+        } else {
+            val reference = buildPyramidKotlin(basePixels, base.width, base.height)
+            if (verify) {
+                val mismatch = accelerated?.let { levels ->
+                    reference.indices.firstOrNull { !reference[it].contentEquals(levels[it]) }
                 }
-                if (same) println("SoftGlassPyramid verify ok")
+                when {
+                    accelerated == null -> println("SoftGlassPyramid fallback")
+                    mismatch != null -> println("SoftGlassPyramid mismatch at level $mismatch, using fallback")
+                    else -> println("SoftGlassPyramid verify ok")
+                }
             }
+            reference
         }
 
         val levels = ArrayList<ImageBitmap>(LEVEL_COUNT)
         var width = base.width
         var height = base.height
+        // 缩放或硬件转软件时已得到独立底图。直接复用，避免再分配并转换一整张 ARGB 位图。
+        // 小图若来自调用方，仍要保留快照，外部后续绘制不能改变已有层级。
         for (i in 0 until LEVEL_COUNT) {
-            levels += createGlassImageBitmap(pyramid[i], width, height)
+            levels += if (i == 0 && base !== wallpaper) base
+            else createGlassImageBitmap(pyramid[i], width, height)
             width = (width / 2).coerceAtLeast(1)
             height = (height / 2).coerceAtLeast(1)
         }
         SoftGlassBackdrop(levels = levels, meanLuma = meanLumaOf(levels.last()))
     }.getOrNull()
+}
+
+private fun Array<IntArray>.hasExpectedDimensions(width: Int, height: Int): Boolean {
+    if (size != LEVEL_COUNT - 1) return false
+    var w = width
+    var h = height
+    for (level in this) {
+        w = (w / 2).coerceAtLeast(1)
+        h = (h / 2).coerceAtLeast(1)
+        if (level.size != w * h) return false
+    }
+    return true
 }
 
 /** 内置实现：逐级 1/2 降采样 + 三次盒式模糊，返回每级像素（含第 0 级）。 */
@@ -109,7 +127,7 @@ private fun buildPyramidKotlin(pixels: IntArray, width: Int, height: Int): Array
         current = downsample2x(current, w, h, nextW, nextH)
         w = nextW
         h = nextH
-        boxBlurTriple(current, w, h, LEVEL_BLUR_RADIUS, scratch)
+        boxBlurTriple(current, w, h, scratch)
         levels[i] = current
     }
     return levels.requireNoNulls()
@@ -125,9 +143,10 @@ fun SoftGlassBackdrop.levelPair(
     if (levelCount <= 1) return LevelPair(0, 0, 0f)
     val last = levelCount - 1
     val r = radiusInBaseTexels.coerceAtLeast(0f)
-    if (r <= 1f) return LevelPair(0, 0, 0f)
+    if (r.isNaN() || r <= 1f) return LevelPair(0, 0, 0f)
     if (r < LEVEL1_SIGMA) {
-        return LevelPair(0, 1, (r / LEVEL1_SIGMA).coerceIn(0f, 1f))
+        // 1 texel 以内保留原图，权重从这里的 0 连续增长到第一级的 1。
+        return LevelPair(0, 1, (r - 1f) / (LEVEL1_SIGMA - 1f))
     }
     val lvl = (1f + ln(r / LEVEL1_SIGMA) / ln(2f)).coerceIn(0f, last.toFloat())
     val a = lvl.toInt().coerceIn(0, last)
@@ -208,6 +227,25 @@ private fun downsample2x(
     val fy = (height / outHeight).coerceAtLeast(1)
     val count = fx * fy
     val out = IntArray(outWidth * outHeight)
+    if (fx == 2 && fy == 2) {
+        // 分开奇偶通道，四项和最多 1020，不会进位到相邻的 16 位槽。
+        val mask = 0x00ff00ff
+        for (y in 0 until outHeight) {
+            val row = 2 * y * width
+            for (x in 0 until outWidth) {
+                val i = row + 2 * x
+                val a = src[i]
+                val b = src[i + 1]
+                val c = src[i + width]
+                val d = src[i + width + 1]
+                val rb = (a and mask) + (b and mask) + (c and mask) + (d and mask)
+                val ag = ((a ushr 8) and mask) + ((b ushr 8) and mask) +
+                    ((c ushr 8) and mask) + ((d ushr 8) and mask)
+                out[y * outWidth + x] = ((rb ushr 2) and mask) or (((ag ushr 2) and mask) shl 8)
+            }
+        }
+        return out
+    }
     for (y in 0 until outHeight) {
         for (x in 0 until outWidth) {
             var sa = 0
@@ -233,62 +271,37 @@ private fun downsample2x(
     return out
 }
 
-private fun boxBlurTriple(
-    pixels: IntArray,
-    width: Int,
-    height: Int,
-    radius: Int,
-    scratch: IntArray,
-) {
-    if (radius <= 0) return
+// 半径固定为 1。横纵两遍都顺行访问，边界像素重复计入，仍然每遍独立向下取整。
+private fun boxBlurTriple(pixels: IntArray, width: Int, height: Int, scratch: IntArray) {
     repeat(3) {
-        boxPass(pixels, scratch, width, height, radius, horizontal = true)
-        boxPass(scratch, pixels, width, height, radius, horizontal = false)
+        for (y in 0 until height) {
+            val first = y * width
+            val last = first + width - 1
+            if (width == 1) {
+                scratch[first] = pixels[first]
+                continue
+            }
+            scratch[first] = mean3(pixels[first], pixels[first], pixels[first + 1])
+            for (i in first + 1 until last) scratch[i] = mean3(pixels[i - 1], pixels[i], pixels[i + 1])
+            scratch[last] = mean3(pixels[last - 1], pixels[last], pixels[last])
+        }
+        for (y in 0 until height) {
+            val above = (y - 1).coerceAtLeast(0) * width
+            val row = y * width
+            val below = (y + 1).coerceAtMost(height - 1) * width
+            for (x in 0 until width) {
+                pixels[row + x] = mean3(scratch[above + x], scratch[row + x], scratch[below + x])
+            }
+        }
     }
 }
 
-private fun boxPass(
-    src: IntArray,
-    dst: IntArray,
-    width: Int,
-    height: Int,
-    radius: Int,
-    horizontal: Boolean,
-) {
-    val outer = if (horizontal) height else width
-    val inner = if (horizontal) width else height
-    val step = if (horizontal) 1 else width
-    val lineStart = if (horizontal) width else 1
-    val count = 2 * radius + 1
-
-    for (o in 0 until outer) {
-        val base = o * lineStart
-        var sa = 0
-        var sr = 0
-        var sg = 0
-        var sb = 0
-        for (i in -radius..radius) {
-            val c = src[base + i.coerceIn(0, inner - 1) * step]
-            sa += (c ushr 24) and 0xFF
-            sr += (c shr 16) and 0xFF
-            sg += (c shr 8) and 0xFF
-            sb += c and 0xFF
-        }
-        for (i in 0 until inner) {
-            dst[base + i * step] =
-                ((sa / count) shl 24) or
-                    ((sr / count) shl 16) or
-                    ((sg / count) shl 8) or
-                    (sb / count)
-
-            val outC = src[base + (i - radius).coerceIn(0, inner - 1) * step]
-            val inC = src[base + (i + radius + 1).coerceIn(0, inner - 1) * step]
-            sa += ((inC ushr 24) and 0xFF) - ((outC ushr 24) and 0xFF)
-            sr += ((inC shr 16) and 0xFF) - ((outC shr 16) and 0xFF)
-            sg += ((inC shr 8) and 0xFF) - ((outC shr 8) and 0xFF)
-            sb += (inC and 0xFF) - (outC and 0xFF)
-        }
-    }
+private fun mean3(a: Int, b: Int, c: Int): Int {
+    val alpha = ((a ushr 24) + (b ushr 24) + (c ushr 24)) / 3
+    val red = (((a ushr 16) and 255) + ((b ushr 16) and 255) + ((c ushr 16) and 255)) / 3
+    val green = (((a ushr 8) and 255) + ((b ushr 8) and 255) + ((c ushr 8) and 255)) / 3
+    val blue = ((a and 255) + (b and 255) + (c and 255)) / 3
+    return (alpha shl 24) or (red shl 16) or (green shl 8) or blue
 }
 
 private fun meanLumaOf(pixels: ImageBitmap): Float {

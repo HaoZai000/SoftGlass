@@ -1,5 +1,7 @@
 package com.haooz.softglass.platform
 
+import androidx.compose.ui.graphics.Canvas
+
 /** 图层 RenderEffect 是否可用（Android 31+，Skiko 恒 true）。 */
 expect fun isRenderEffectSupported(): Boolean
 
@@ -11,3 +13,6 @@ expect fun isRuntimeShaderEffectSupported(): Boolean
 
 /** 柔光玻璃 shader 是否可用；不可用时玻璃件退回纯色表面。 */
 expect fun isSoftGlassShaderAvailable(): Boolean
+
+/** 父录制层能否实时回放子图层新内容，仅限硬件画布。 */
+internal expect fun Canvas.retainsChildLayers(): Boolean

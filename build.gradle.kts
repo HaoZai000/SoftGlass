@@ -7,7 +7,7 @@ plugins {
 }
 
 group = "com.haooz.softglass"
-version = providers.gradleProperty("softglass.version").getOrElse("0.1.15")
+version = providers.gradleProperty("softglass.version").getOrElse("0.1.16")
 
 // 必须与 plugins 块里的 Compose 插件版本一致。
 val composeVersion = "1.13.0"

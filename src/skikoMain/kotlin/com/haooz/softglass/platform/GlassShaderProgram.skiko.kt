@@ -1,10 +1,12 @@
 package com.haooz.softglass.platform
 
-import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asSkiaBitmap
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.skiaCanvas
 import androidx.compose.ui.graphics.toComposeImageBitmap
 import org.jetbrains.skia.BlendMode
+import org.jetbrains.skia.ColorAlphaType
+import org.jetbrains.skia.ColorType
 import org.jetbrains.skia.Image
 import org.jetbrains.skia.ImageInfo
 import org.jetbrains.skia.Paint
@@ -52,7 +54,7 @@ actual class GlassShaderProgram actual constructor(source: String) {
     }
 }
 
-// Skia N32 在小端是 BGRA_8888，Compose 的 ARGB Int 内存顺序即 B,G,R,A，按字节摊平即可。
+// toPixelMap 提供未预乘的 ARGB。按 BGRA 写入后保留直通 alpha，避免半透明像素被再次反预乘。
 actual fun createGlassImageBitmap(pixels: IntArray, width: Int, height: Int): ImageBitmap {
     val bytes = ByteArray(pixels.size * 4)
     var i = 0
@@ -62,7 +64,7 @@ actual fun createGlassImageBitmap(pixels: IntArray, width: Int, height: Int): Im
         bytes[i++] = ((c shr 16) and 0xFF).toByte()
         bytes[i++] = ((c ushr 24) and 0xFF).toByte()
     }
-    val info = ImageInfo.makeN32Premul(width, height)
+    val info = ImageInfo(width, height, ColorType.BGRA_8888, ColorAlphaType.UNPREMUL)
     return Image.makeRaster(info, bytes, width * 4).toComposeImageBitmap()
 }
 

@@ -9,22 +9,25 @@ package com.haooz.softglass.platform
  */
 internal class UniformCache {
 
+    // 首次写入即使全为 0，也要初始化平台的实际 uniform。后续不同尺寸的 G2 面板复用缓冲。
     private val floats = HashMap<String, FloatArray>(160)
     private val ints = HashMap<String, IntArray>(16)
     private val colors = HashMap<String, Int>(8)
     fun setFloat1(name: String, value: Float): Boolean {
-        var a = floats.getOrPut(name) { FloatArray(1) }
-        if (a.size != 1) {
-            a = FloatArray(1).also { floats[name] = it }
+        val a = floats[name]
+        if (a == null || a.size != 1) {
+            floats[name] = floatArrayOf(value)
+            return true
         }
         if (a[0] == value) return false
         a[0] = value
         return true
     }
     fun setFloat2(name: String, value1: Float, value2: Float): Boolean {
-        var a = floats.getOrPut(name) { FloatArray(2) }
-        if (a.size != 2) {
-            a = FloatArray(2).also { floats[name] = it }
+        val a = floats[name]
+        if (a == null || a.size != 2) {
+            floats[name] = floatArrayOf(value1, value2)
+            return true
         }
         if (a[0] == value1 && a[1] == value2) return false
         a[0] = value1
@@ -32,9 +35,10 @@ internal class UniformCache {
         return true
     }
     fun setFloat3(name: String, value1: Float, value2: Float, value3: Float): Boolean {
-        var a = floats.getOrPut(name) { FloatArray(3) }
-        if (a.size != 3) {
-            a = FloatArray(3).also { floats[name] = it }
+        val a = floats[name]
+        if (a == null || a.size != 3) {
+            floats[name] = floatArrayOf(value1, value2, value3)
+            return true
         }
         if (a[0] == value1 && a[1] == value2 && a[2] == value3) return false
         a[0] = value1
@@ -43,9 +47,10 @@ internal class UniformCache {
         return true
     }
     fun setFloat4(name: String, value1: Float, value2: Float, value3: Float, value4: Float): Boolean {
-        var a = floats.getOrPut(name) { FloatArray(4) }
-        if (a.size != 4) {
-            a = FloatArray(4).also { floats[name] = it }
+        val a = floats[name]
+        if (a == null || a.size != 4) {
+            floats[name] = floatArrayOf(value1, value2, value3, value4)
+            return true
         }
         if (a[0] == value1 && a[1] == value2 && a[2] == value3 && a[3] == value4) return false
         a[0] = value1
@@ -56,23 +61,29 @@ internal class UniformCache {
     }
     fun setFloatArray(name: String, values: FloatArray): Boolean {
         val prev = floats[name]
-        if (prev != null && prev.contentEquals(values)) return false
-        floats[name] = values.copyOf()
+        if (prev == null || prev.size != values.size) {
+            floats[name] = values.copyOf()
+        } else {
+            if (prev.contentEquals(values)) return false
+            values.copyInto(prev)
+        }
         return true
     }
     fun setInt1(name: String, value: Int): Boolean {
-        var a = ints.getOrPut(name) { IntArray(1) }
-        if (a.size != 1) {
-            a = IntArray(1).also { ints[name] = it }
+        val a = ints[name]
+        if (a == null || a.size != 1) {
+            ints[name] = intArrayOf(value)
+            return true
         }
         if (a[0] == value) return false
         a[0] = value
         return true
     }
     fun setInt2(name: String, value1: Int, value2: Int): Boolean {
-        var a = ints.getOrPut(name) { IntArray(2) }
-        if (a.size != 2) {
-            a = IntArray(2).also { ints[name] = it }
+        val a = ints[name]
+        if (a == null || a.size != 2) {
+            ints[name] = intArrayOf(value1, value2)
+            return true
         }
         if (a[0] == value1 && a[1] == value2) return false
         a[0] = value1
@@ -80,9 +91,10 @@ internal class UniformCache {
         return true
     }
     fun setInt3(name: String, value1: Int, value2: Int, value3: Int): Boolean {
-        var a = ints.getOrPut(name) { IntArray(3) }
-        if (a.size != 3) {
-            a = IntArray(3).also { ints[name] = it }
+        val a = ints[name]
+        if (a == null || a.size != 3) {
+            ints[name] = intArrayOf(value1, value2, value3)
+            return true
         }
         if (a[0] == value1 && a[1] == value2 && a[2] == value3) return false
         a[0] = value1
@@ -91,9 +103,10 @@ internal class UniformCache {
         return true
     }
     fun setInt4(name: String, value1: Int, value2: Int, value3: Int, value4: Int): Boolean {
-        var a = ints.getOrPut(name) { IntArray(4) }
-        if (a.size != 4) {
-            a = IntArray(4).also { ints[name] = it }
+        val a = ints[name]
+        if (a == null || a.size != 4) {
+            ints[name] = intArrayOf(value1, value2, value3, value4)
+            return true
         }
         if (a[0] == value1 && a[1] == value2 && a[2] == value3 && a[3] == value4) return false
         a[0] = value1
@@ -104,8 +117,12 @@ internal class UniformCache {
     }
     fun setIntArray(name: String, values: IntArray): Boolean {
         val prev = ints[name]
-        if (prev != null && prev.contentEquals(values)) return false
-        ints[name] = values.copyOf()
+        if (prev == null || prev.size != values.size) {
+            ints[name] = values.copyOf()
+        } else {
+            if (prev.contentEquals(values)) return false
+            values.copyInto(prev)
+        }
         return true
     }
     fun setColor(name: String, argb: Int): Boolean {

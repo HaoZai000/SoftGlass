@@ -2,6 +2,8 @@ package com.haooz.softglass.platform
 
 import android.os.Build
 import androidx.annotation.ChecksSdkIntAtLeast
+import androidx.compose.ui.graphics.Canvas
+import androidx.compose.ui.graphics.nativeCanvas
 
 @ChecksSdkIntAtLeast(Build.VERSION_CODES.S)
 actual fun isRenderEffectSupported(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
@@ -12,3 +14,6 @@ actual fun isRuntimeShaderSupported(): Boolean = Build.VERSION.SDK_INT >= Build.
 actual fun isRuntimeShaderEffectSupported(): Boolean = isRuntimeShaderSupported()
 
 actual fun isSoftGlassShaderAvailable(): Boolean = Build.VERSION.SDK_INT >= 33
+
+internal actual fun Canvas.retainsChildLayers(): Boolean =
+    Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && nativeCanvas.isHardwareAccelerated

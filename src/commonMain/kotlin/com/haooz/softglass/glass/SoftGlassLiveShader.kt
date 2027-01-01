@@ -24,24 +24,25 @@ const float3 GLASS_LUMA = float3(0.2126, 0.7152, 0.0722);
 
 float luma(float3 c) { return dot(c, GLASS_LUMA); }
 
-// 采样默认落在面板矩形内。采样层为了模糊向外多铺了一圈，那一圈只服务模糊；
-// 折射 / 反射若取到它，边缘会吸到面板外侧的内容，出现一条暗带。
-// 融球开启时 uMeltBleed = 外扩量：桥面与水滴本来就画在面板外，必须能采到那一圈的
-// 真实内容，否则桥会拉出面板边缘的最后一列像素。
+// 主采样点已通过 SDF 覆盖测试。桥面和水滴可直接读到面板外的真实背景。
 float4 sampleContentRGBA(float2 p) {
-    float2 lo = uShapeRect.xy + 0.5 - float2(uMeltBleed);
-    float2 hi = uShapeRect.zw - 0.5 + float2(uMeltBleed);
-    float4 s = content.eval(clamp(p, lo, hi));
+    float4 s = content.eval(p);
     return float4(s.rgb / max(s.a, 1e-4), s.a);
 }
 
-// 面板滑出屏幕时，采样层里对应那块是空的（透明）。空内容的 rgb 是 0，除以 alpha 得到纯黑，
-// 拿去当颜色就会在卡片边缘画出一条黑带。取色先退到 anchor 这个像素：它脚下有内容，
-// 覆盖度才不会是 0；退不回来就说明这个像素本来就没内容，交给覆盖度收掉。
+// 只有采样中心真的走出面板时才放开对应方向的边界。若按融球开关整体外扩，
+// 相邻控件进入阈值的一帧，远端光带和底色也会跳到面板外的纹理上。
 float4 sampleColorRGBA(float2 p, float2 anchor) {
-    float4 s = sampleContentRGBA(p);
+    float2 lo = uShapeRect.xy + 0.5;
+    float2 hi = uShapeRect.zw - 0.5;
+    if (uMeltBleed > 0.0) {
+        lo = min(lo, anchor);
+        hi = max(hi, anchor);
+    }
+    float4 s = sampleContentRGBA(clamp(p, lo, hi));
+    // 面板滑出屏幕时透明黑不能参与调色，先回退半程，再回到中心。
     if (s.a < 0.02) {
-        s = sampleContentRGBA(mix(p, anchor, 0.5));
+        s = sampleContentRGBA(clamp(mix(p, anchor, 0.5), lo, hi));
         if (s.a < 0.02) { s = sampleContentRGBA(anchor); }
     }
     return s;
@@ -54,12 +55,10 @@ float3 sampleContent(float2 p, float2 anchor) {
 float3 contentBig(float2 p, float3 center) {
     float2 shapeSize = max(uShapeRect.zw - uShapeRect.xy, float2(1.0));
     float r = min(shapeSize.x, shapeSize.y) * 0.42;
-    float3 sum = center;
-    for (int i = 0; i < 2; i++) {
-        float a = float(i) * 3.1415927 + 0.6;
-        sum += sampleContent(p + float2(cos(a), sin(a)) * r, p);
-    }
-    return sum / 3.0;
+    // 两个采样方向相差 π，方向不随像素变化。
+    float2 forward = float2(cos(0.6), sin(0.6));
+    float2 backward = float2(cos(3.1415927 + 0.6), sin(3.1415927 + 0.6));
+    return (center + sampleContent(p + forward * r, p) + sampleContent(p + backward * r, p)) / 3.0;
 }
 
 float smooth5Map(float t) {
@@ -174,19 +173,8 @@ GlassLook glassSelfLook() {
 }
 """
 
-/** 无邻居、无水滴、无按压光斑的独立轻量程序；保留给直接取源码的调用方。 */
-// 标准 runtimeShaderEffect 入口已统一复用 SELF_LIGHT 程序，避免普通态与首次按压各编译一份管线。
-val SOFT_GLASS_LIVE_PLAIN_SHADER = GLASS_SDF + GLASS_LIQUID + """
-uniform float uMeltBleed;
-""" + SOFT_GLASS_LIVE_CORE + GLASS_COLOR_LOOK + SOFT_GLASS_LIVE_SELF_LOOK + """
-half4 main(float2 fragCoord) {
-    float2 shapeSize = max(uShapeRect.zw - uShapeRect.xy, float2(1.0));
-    float2 halfSize = shapeSize * 0.5;
-    float2 p = fragCoord - (uShapeRect.xy + uShapeRect.zw) * 0.5;
-    float2 nrm;
-    float sd = glassSd(p, halfSize, uCfg0.x + 2.0, nrm);
-    if (sd > 0.0) { return half4(0.0); }
-
+// 三种程序共用同一份光学计算，输入为上一步求出的距离、法线和面板坐标。
+private const val LIVE_OPTICS = """
     float x = clamp(-sd / max(uCfg0.x, 1e-3), 0.0, 1.0);
     float2 cd = circleAt(x);
     float circle = cd.x;
@@ -208,14 +196,13 @@ half4 main(float2 fragCoord) {
     float coverage = smoothstep(0.0, 0.25, centerSample.a);
 
     float3 refractionCol;
-    if (inner) {
+    if (inner || (uLiquid0.x <= 0.5 && uCfg0.w < 0.5)) {
         refractionCol = centerSample.rgb;
     } else if (uLiquid0.x > 0.5) {
         refractionCol = sampleLiquidContent(fragCoord, p, halfSize, nrm, sd);
     } else {
         float3 refractDir = miRefract(float3(0.0, 0.0, -1.0), normal, 1.0 / uCfg1.y);
         float refractThickness = mix((uCfg0.w - uCfg0.x) * 2.0, uCfg0.w * 2.0, w);
-        refractThickness *= step(0.5, uCfg0.w);
         refractionCol = sampleContent(fragCoord + refractDir.xy * refractThickness, fragCoord);
     }
 
@@ -225,17 +212,24 @@ half4 main(float2 fragCoord) {
         materialRgb = refractionCol;
     } else {
         float2 refractXY = 2.0 * normal.z * normal.xy;
-        float3 reflectionCol = sampleContent(fragCoord + refractXY * (uCfg1.x * (1.0 - w)), fragCoord);
+        float3 reflectionCol = centerSample.rgb;
+        if (uCfg1.x != 0.0) {
+            reflectionCol = sampleContent(fragCoord + refractXY * (uCfg1.x * (1.0 - w)), fragCoord);
+        }
         materialRgb = mix(refractionCol, reflectionCol, (1.0 - nmlZ) * uCfg1.z * edgeGate);
         materialRgb = addLight(materialRgb, reflectionCol, (1.0 - w) * uCfg1.w * edgeGate);
     }
+    float tEdge = smoothstep(0.0, 1.0, (fragCoord.y - uShapeRect.y) / max(shapeSize.y, 1.0));
+    float bottomWeight = tEdge * tEdge;
+"""
 
-    float3 bigCol = contentBig(fragCoord, centerSample.rgb);
-    GlassLook look = glassSelfLook();
+// 外观由各程序决定；无玻璃体浓度时，大范围底色采样的权重恒为零。
+private const val LIVE_TINT = """
+    float3 bigCol = centerSample.rgb;
+    if (look.bodyDensity > 0.0) { bigCol = contentBig(fragCoord, centerSample.rgb); }
     float4 glassMaterial = processGlassColorLook(materialRgb, bigCol, look);
 
-    float tEdge = smoothstep(0.0, 1.0, (fragCoord.y - uShapeRect.y) / max(shapeSize.y, 1.0));
-    glassMaterial.rgb += tEdge * tEdge * look.innerBottom;
+    glassMaterial.rgb += bottomWeight * look.innerBottom;
     if (!inner && look.edgeHighlight > 0.001) {
         float4 lit = processLightingLook(glassMaterial, normal, x, uCfg3.x, look.lightIntensity, look.lightOpposite);
         glassMaterial = mix(glassMaterial, lit, edgeGate * look.edgeHighlight);
@@ -244,6 +238,24 @@ half4 main(float2 fragCoord) {
         glassMaterial = pow(glassMaterial, float4(look.colorPow));
     }
     glassMaterial.rgb = mix(clamp(glassMaterial.rgb, float3(0.0), float3(1.0)), look.glassColor, look.unshade);
+"""
+
+/** 无邻居、无水滴、无按压光斑的独立轻量程序；保留给直接取源码的调用方。 */
+// 标准 runtimeShaderEffect 入口已统一复用 SELF_LIGHT 程序，避免普通态与首次按压各编译一份管线。
+val SOFT_GLASS_LIVE_PLAIN_SHADER = GLASS_SDF + GLASS_LIQUID + """
+uniform float uMeltBleed;
+""" + SOFT_GLASS_LIVE_CORE + GLASS_COLOR_LOOK + SOFT_GLASS_LIVE_SELF_LOOK + """
+half4 main(float2 fragCoord) {
+    float2 shapeSize = max(uShapeRect.zw - uShapeRect.xy, float2(1.0));
+    float2 halfSize = shapeSize * 0.5;
+    float2 p = fragCoord - (uShapeRect.xy + uShapeRect.zw) * 0.5;
+    float2 nrm;
+    float sd = glassSd(p, halfSize, uCfg0.x + 2.0, nrm);
+    if (sd > 0.0) { return half4(0.0); }
+
+$LIVE_OPTICS
+    GlassLook look = glassSelfLook();
+$LIVE_TINT
     float baseAlpha = clamp(look.alpha, 0.0, 1.0) * finalAlpha * coverage;
     glassMaterial.a *= baseAlpha;
     return half4(glassMaterial.rgb * glassMaterial.a, glassMaterial.a);
@@ -329,63 +341,9 @@ half4 main(float2 fragCoord) {
     float sd = glassSd(p, halfSize, uCfg0.x + 2.0, nrm);
     if (sd > 0.0) { return half4(0.0); }
 
-    float x = clamp(-sd / max(uCfg0.x, 1e-3), 0.0, 1.0);
-    float2 cd = circleAt(x);
-    float circle = cd.x;
-    float a = max(1.0 - circle, 1e-6);
-    float w = (x >= 0.85)
-        ? 1.0
-        : (uCfg0.y == 4.0 ? 1.0 - (a * a) * (a * a) : 1.0 - pow(a, uCfg0.y));
-    float nmlZ = (x >= 0.85) ? 1.0 : circle;
-
-    bool inner = (1.0 - w) <= 0.000001;
-    float g = inner ? 0.0 : uCfg0.y * ((1.0 - w) / a) * cd.y;
-    g = min(g, 64.0);
-    float finalAlpha = inner ? 1.0 : smoothstep(0.0, uCfg4.x, nmlZ);
-
-    float2 nxy = inner ? float2(0.0) : nrm * g;
-    float3 normal = inner ? float3(0.0, 0.0, 1.0) : normalize(float3(nxy.x, nxy.y, 1.0));
-
-    float4 centerSample = sampleContentRGBA(fragCoord);
-    float coverage = smoothstep(0.0, 0.25, centerSample.a);
-
-    float3 refractionCol;
-    if (inner) {
-        refractionCol = centerSample.rgb;
-    } else if (uLiquid0.x > 0.5) {
-        refractionCol = sampleLiquidContent(fragCoord, p, halfSize, nrm, sd);
-    } else {
-        float3 refractDir = miRefract(float3(0.0, 0.0, -1.0), normal, 1.0 / uCfg1.y);
-        float refractThickness = mix((uCfg0.w - uCfg0.x) * 2.0, uCfg0.w * 2.0, w);
-        refractThickness *= step(0.5, uCfg0.w);
-        refractionCol = sampleContent(fragCoord + refractDir.xy * refractThickness, fragCoord);
-    }
-
-    float3 materialRgb;
-    float edgeGate = liquidEdgeGate(x);
-    if (inner) {
-        materialRgb = refractionCol;
-    } else {
-        float2 refractXY = 2.0 * normal.z * normal.xy;
-        float3 reflectionCol = sampleContent(fragCoord + refractXY * (uCfg1.x * (1.0 - w)), fragCoord);
-        materialRgb = mix(refractionCol, reflectionCol, (1.0 - nmlZ) * uCfg1.z * edgeGate);
-        materialRgb = addLight(materialRgb, reflectionCol, (1.0 - w) * uCfg1.w * edgeGate);
-    }
-
-    float3 bigCol = contentBig(fragCoord, centerSample.rgb);
+$LIVE_OPTICS
     GlassLook look = glassSelfLook();
-    float4 glassMaterial = processGlassColorLook(materialRgb, bigCol, look);
-
-    float tEdge = smoothstep(0.0, 1.0, (fragCoord.y - uShapeRect.y) / max(shapeSize.y, 1.0));
-    glassMaterial.rgb += tEdge * tEdge * look.innerBottom;
-    if (!inner && look.edgeHighlight > 0.001) {
-        float4 lit = processLightingLook(glassMaterial, normal, x, uCfg3.x, look.lightIntensity, look.lightOpposite);
-        glassMaterial = mix(glassMaterial, lit, edgeGate * look.edgeHighlight);
-    }
-    if (uCfg6.w > 0.5) {
-        glassMaterial = pow(glassMaterial, float4(look.colorPow));
-    }
-    glassMaterial.rgb = mix(clamp(glassMaterial.rgb, float3(0.0), float3(1.0)), look.glassColor, look.unshade);
+$LIVE_TINT
     if (uSelfLightA.w > 0.0001) { glassMaterial.rgb = glassApplySelfLight(glassMaterial.rgb, p); }
     float baseAlpha = clamp(look.alpha, 0.0, 1.0) * finalAlpha * coverage;
     glassMaterial.a *= baseAlpha;
@@ -561,77 +519,19 @@ half4 main(float2 fragCoord) {
     }
     if (sd > 0.0) { return half4(0.0); }
 
-    float x = clamp(-sd / max(uCfg0.x, 1e-3), 0.0, 1.0);
-    float2 cd = circleAt(x);
-    float circle = cd.x;
-    float a = max(1.0 - circle, 1e-6);
-    float w = (x >= 0.85)
-        ? 1.0
-        : (uCfg0.y == 4.0 ? 1.0 - (a * a) * (a * a) : 1.0 - pow(a, uCfg0.y));
-    float nmlZ = (x >= 0.85) ? 1.0 : circle;
-
-    bool inner = (1.0 - w) <= 0.000001;
-    float g = inner ? 0.0 : uCfg0.y * ((1.0 - w) / a) * cd.y;
-    g = min(g, 64.0);
-
-    float finalAlpha = inner ? 1.0 : smoothstep(0.0, uCfg4.x, nmlZ);
-
-    float2 nxy = inner ? float2(0.0) : nrm * g;
-    float3 normal = inner
-        ? float3(0.0, 0.0, 1.0)
-        : normalize(float3(nxy.x, nxy.y, 1.0));
-
-    float4 centerSample = sampleContentRGBA(fragCoord);
-    float coverage = smoothstep(0.0, 0.25, centerSample.a);
-
-    float3 refractionCol;
-    if (inner) {
-        refractionCol = centerSample.rgb;
-    } else if (uLiquid0.x > 0.5) {
-        refractionCol = sampleLiquidContent(fragCoord, p, halfSize, nrm, sd);
-    } else {
-        float3 refractDir = miRefract(float3(0.0, 0.0, -1.0), normal, 1.0 / uCfg1.y);
-        float refractThickness = mix((uCfg0.w - uCfg0.x) * 2.0, uCfg0.w * 2.0, w);
-        refractThickness *= step(0.5, uCfg0.w);
-        refractionCol = sampleContent(fragCoord + refractDir.xy * refractThickness, fragCoord);
-    }
-
-    float3 materialRgb;
-    float edgeGate = liquidEdgeGate(x);
-    if (inner) {
-        materialRgb = refractionCol;
-    } else {
-        float2 refractXY = 2.0 * normal.z * normal.xy;
-        float3 reflectionCol = sampleContent(
-            fragCoord + refractXY * (uCfg1.x * (1.0 - w)), fragCoord
-        );
-        materialRgb = mix(refractionCol, reflectionCol, (1.0 - nmlZ) * uCfg1.z * edgeGate);
-        materialRgb = addLight(materialRgb, reflectionCol, (1.0 - w) * uCfg1.w * edgeGate);
-    }
-
-    float3 bigCol = contentBig(fragCoord, centerSample.rgb);
-
+$LIVE_OPTICS
+    bottomWeight = glassMeltBottom(p, nearSide, bottomWeight);
+    finalAlpha = glassMeltAlpha(finalAlpha, sd, nrm);
     // 桥面通常只占面板很小一块；权重为 0 的像素直接读自身材质，避免整块面板做四路加权。
     // 所有邻居外观与自身一致时（uMeltLookSame）同样直接读自身材质：加权和恒等于自身。
     float awMax = max(max(aw.x, aw.y), max(aw.z, aw.w));
-    GlassLook look = uMeltCount > 0.5 && uMeltLookSame < 0.5 && awMax > 0.001
-        ? glassMeltedLook(aw)
-        : glassSelfLook();
-
-    float4 glassMaterial = processGlassColorLook(materialRgb, bigCol, look);
-
-    float tEdge = smoothstep(0.0, 1.0, (fragCoord.y - uShapeRect.y) / max(shapeSize.y, 1.0));
-    glassMaterial.rgb += tEdge * tEdge * look.innerBottom;
-
-    if (!inner && look.edgeHighlight > 0.001) {
-        float4 lit = processLightingLook(glassMaterial, normal, x, uCfg3.x, look.lightIntensity, look.lightOpposite);
-        glassMaterial = mix(glassMaterial, lit, edgeGate * look.edgeHighlight);
+    // 部分 Android GLES 编译器拒绝结构体三元表达式，AGSL 前端却会接受它。
+    GlassLook look = glassSelfLook();
+    if (uMeltCount > 0.5 && uMeltLookSame < 0.5 && awMax > 0.001) {
+        look = glassMeltedLook(aw);
     }
 
-    if (uCfg6.w > 0.5) {
-        glassMaterial = pow(glassMaterial, float4(look.colorPow));
-    }
-    glassMaterial.rgb = mix(clamp(glassMaterial.rgb, float3(0.0), float3(1.0)), look.glassColor, look.unshade);
+$LIVE_TINT
     if ($lightGuard) {
         glassMaterial.rgb = glassApplyLights(glassMaterial.rgb, p, lightWs, lightAw);
     }

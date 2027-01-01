@@ -2,11 +2,11 @@ package com.haooz.softglass.shape
 
 import androidx.compose.runtime.Immutable
 import androidx.compose.ui.geometry.Size
-import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.PI
 import kotlin.math.sin
 import kotlin.math.sqrt
 
@@ -116,13 +116,16 @@ class G2CornerGeometry(
         val sy = aEnd.y - arcCenter.y
         val ex = bStart.x - arcCenter.x
         val ey = bStart.y - arcCenter.y
-        val inSpan = (sx * vy - sy * vx) <= 0.0 && (vx * ey - vy * ex) <= 0.0
+        val inSpan = rr > 1e-9 && vx * (sx + ex) + vy * (sy + ey) >= 0.0 &&
+            (sx * vy - sy * vx) <= 0.0 && (vx * ey - vy * ex) <= 0.0
         if (inSpan) {
             offer(arcCenter.x + vx / rr * arcRadius, arcCenter.y + vy / rr * arcRadius, vx / rr, vy / rr)
         } else {
             val toA = hypot(ax - aEnd.x, bx - aEnd.y)
             val toB = hypot(ax - bStart.x, bx - bStart.y)
-            if (toA <= toB) offer(aEnd.x, aEnd.y, vx / rr, vy / rr) else offer(bStart.x, bStart.y, vx / rr, vy / rr)
+            val r = max(arcRadius, 1e-9)
+            if (toA <= toB) offer(aEnd.x, aEnd.y, sx / r, sy / r)
+            else offer(bStart.x, bStart.y, ex / r, ey / r)
         }
 
         val s = (ax - bqx) * nqx + (bx - bqy) * nqy
@@ -178,7 +181,7 @@ object G2CornerField {
      *
      * 仅覆盖圆角矩形：半径等于短边一半时 `Continuity` 改走胶囊拓扑，不属于单个角，调用方需自行避免。
      * 要求 `arcFraction < 1`；[G2Profile.RoundedRectangle] 为 5/9、[G2Profile.Capsule] 为 0，
-     * 传 [G2Profile.Circular] 会使贝塞尔退化，场不可用。
+     * 纯圆弧剖面没有肩部，两个投影比例都取 1。
      */
     fun of(
         radiusPx: Float,
@@ -187,11 +190,10 @@ object G2CornerField {
     ): G2CornerGeometry {
         val maxRadius = (min(size.width, size.height) * 0.5f).toDouble()
         val r = radiusPx.toDouble().coerceIn(0.0, maxRadius)
-        val ext = continuity.profile.extendedFraction
         val centerX = size.width * 0.5
         val centerY = size.height * 0.5
-        val ratioH = if (r > 0.0) ((centerX / r - 1.0) / ext).coerceIn(0.0, 1.0) else 1.0
-        val ratioV = if (r > 0.0) ((centerY / r - 1.0) / ext).coerceIn(0.0, 1.0) else 1.0
+        val ratioH = continuity.profile.fitFraction(centerX, r)
+        val ratioV = continuity.profile.fitFraction(centerY, r)
         return build(r, ratioH, ratioV, continuity)
     }
 
@@ -221,8 +223,8 @@ object G2CornerField {
         val arcKScale = 1.0 + (profile.arcCurvatureScale - 1.0) * ratio
 
         // 肩部收在圆弧自身曲率上，与 G2Continuity 同一不变式
-        val bezH = G2Profile(extFrac * ratioH, arcFrac, arcKScale, arcKScale).baseBezier
-        val bezV = G2Profile(extFrac * ratioV, arcFrac, arcKScale, arcKScale).baseBezier
+        val bezH = continuity.shoulder(extFrac * ratioH, arcFrac, arcKScale)
+        val bezV = continuity.shoulder(extFrac * ratioV, arcFrac, arcKScale)
 
         // 局部系 (u 向右、v 向下) → 角部系 (a = r(1-u), b = r·v)
         fun h(p: Point) = Point(r - p.x * r, p.y * r)
@@ -269,31 +271,37 @@ float g2CornerSdP(float2 q, float2 ext, float4 bezA, float4 bezB, float4 ends, f
     g2Offer(q, float2(max(q.x, ext.x), 0.0), float2(0.0, -1.0), best, bq, bn);
     g2Offer(q, float2(0.0, max(q.y, ext.y)), float2(-1.0, 0.0), best, bq, bn);
 
-    float2 hit;
-    float2 tan;
-    g2CubicHit(q, float2(ext.x, 0.0), bezA.xy, bezA.zw, ends.xy, hit, tan);
-    n = float2(-tan.y, tan.x) / max(length(tan), 1e-6);
-    g2Offer(q, hit, n, best, bq, bn);
-
-    g2CubicHit(q, ends.zw, bezB.xy, bezB.zw, float2(0.0, ext.y), hit, tan);
-    n = float2(-tan.y, tan.x) / max(length(tan), 1e-6);
-    g2Offer(q, hit, n, best, bq, bn);
-
     float2 v = q - arc.xy;
     float rr = max(length(v), 1e-6);
     float2 vs = ends.xy - arc.xy;
     float2 ve = ends.zw - arc.xy;
-    bool inSpan = (vs.x * v.y - vs.y * v.x) <= 0.0 && (v.x * ve.y - v.y * ve.x) <= 0.0;
+    // 圆心没有径向方向。零向量投影会把圆心误报成边界，造成中间的透明针孔。
+    bool inSpan = rr > 1e-6 && dot(v, vs + ve) >= 0.0 &&
+        (vs.x * v.y - vs.y * v.x) <= 0.0 && (v.x * ve.y - v.y * ve.x) <= 0.0;
     if (inSpan) {
         g2Offer(q, arc.xy + v / rr * arc.z, v / rr, best, bq, bn);
     } else if (length(q - ends.xy) <= length(q - ends.zw)) {
-        g2Offer(q, ends.xy, v / rr, best, bq, bn);
+        g2Offer(q, ends.xy, vs / max(arc.z, 1e-6), best, bq, bn);
     } else {
-        g2Offer(q, ends.zw, v / rr, best, bq, bn);
+        g2Offer(q, ends.zw, ve / max(arc.z, 1e-6), best, bq, bn);
+    }
+
+    float2 hit;
+    float2 tan;
+    if (g2CanImprove(q, float2(ext.x, 0.0), bezA.xy, bezA.zw, ends.xy, best)) {
+        g2CubicHit(q, float2(ext.x, 0.0), bezA.xy, bezA.zw, ends.xy, hit, tan);
+        n = float2(-tan.y, tan.x) / max(length(tan), 1e-6);
+        g2Offer(q, hit, n, best, bq, bn);
+    }
+
+    if (g2CanImprove(q, ends.zw, bezB.xy, bezB.zw, float2(0.0, ext.y), best)) {
+        g2CubicHit(q, ends.zw, bezB.xy, bezB.zw, float2(0.0, ext.y), hit, tan);
+        n = float2(-tan.y, tan.x) / max(length(tan), 1e-6);
+        g2Offer(q, hit, n, best, bq, bn);
     }
 
     nrm = bn;
-    return dot(q - bq, bn) < 0.0 ? -best : best;
+    return (dot(q - bq, bn) < 0.0 ? -1.0 : 1.0) * sqrt(best);
 }
 
 float g2CornerSd(float2 q, out float2 nrm) {

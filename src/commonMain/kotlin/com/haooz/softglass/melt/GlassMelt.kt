@@ -2,35 +2,39 @@ package com.haooz.softglass.melt
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.Immutable
-import androidx.compose.runtime.Stable
-import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
+import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.runtime.Stable
 import androidx.compose.ui.composed
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.GraphicsLayerScope
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
-import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.GraphicsLayerScope
+import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.layout.findRootCoordinates
 import androidx.compose.ui.layout.LayoutCoordinates
-import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.node.DrawModifierNode
-import androidx.compose.ui.node.ModifierNodeElement
-import androidx.compose.ui.platform.InspectorInfo
+import androidx.compose.ui.node.GlobalPositionAwareModifierNode
 import androidx.compose.ui.node.invalidateDraw
+import androidx.compose.ui.node.ModifierNodeElement
+import androidx.compose.ui.node.requireDensity
+import androidx.compose.ui.platform.InspectorInfo
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.LayoutDirection
 import com.haooz.softglass.glass.GlassMeltAppearance
 import com.haooz.softglass.glass.GlassPressLightSnapshot
 import com.haooz.softglass.glass.GlassPressLightState
@@ -45,7 +49,7 @@ import kotlin.math.min
  * 融球配置。
  *
  * @param reach 触发融球的距离阈值：两块玻璃的间隙 **小于** 它才融球，否则保持正常；按 density 换算 px。
- * 默认 8dp。间隙越小桥越粗，小于约 0.7×reach 时软度拉满。
+ * 默认 8dp。间隙越小桥越粗，小于等于 0.9×reach 时软度拉满。
  * @param maxNeighbors 每块玻璃最多融合的邻居数，封顶 4（shader 侧就是 4 组 uniform）。
  */
 @Immutable
@@ -61,10 +65,11 @@ data class GlassMeltConfig(
  * 轮廓、倒角、折射与高光会像两滴水一样融成一个身体，分开时再拉丝断开。
  *
  * 融球由组件显式开启（`drawBackdrop(melt = true)` / `softGlass(meltEnabled = true)`），
- * 无材质或普通柔光控件保持关闭。开启后若不在任何 [GlassMeltGroup] 里，会加入进程级共享注册表；
- * [GlassMeltGroup] 用来「圈定一组 + 换配置」，例如 `GlassMeltGroup(GlassMeltConfig(enabled = false)) { ... }` 关闭子树。
- * 相互重叠的玻璃（弹窗盖在面板上、按钮嵌在卡片里）不参与融合，只融真正「靠近 / 相邻」的。
- * 孤立的玻璃没有邻居时 shader / 外扩 padding 都走原路径，零额外开销。
+ * 实色控件用 [solidMeltSurface] 加入，和玻璃分开配对。未放入 [GlassMeltGroup] 时使用共享注册表，
+ * 用 `GlassMeltGroup(config = GlassMeltConfig(enabled = false)) { ... }` 关闭子树的融合。
+ * 同组内的部分重叠仍会融合，嵌套或交叠超过较小布局面积 85% 时跳过。
+ * 叠放的页面或弹窗应各用一个 [GlassMeltGroup]，以免上下层仍挂载的控件相互配对。
+ * 孤立的玻璃没有邻居时使用原来的着色器和边距。
  */
 val LocalGlassMeltRegistry = compositionLocalOf<GlassMeltRegistry?> { null }
 
@@ -121,6 +126,8 @@ internal data class MeltRect(
     val layoutCy: Float = cy,
 )
 
+private val noShaderGeometry = FloatArray(0)
+
 /** 邻居给 shader 的参数（本节点面板中心为原点，px）。 */
 class GlassMeltNeighbor(
     val centerX: Float,
@@ -148,6 +155,9 @@ class GlassMeltNeighbor(
     /** 构造时传入的公共高光快照；内部活跃邻居会在读取时取实时快照。 */
     pressLight: GlassPressLightSnapshot? = null,
 ) {
+    // 0..1 的连接进度用于外观和光斑。即使颜色权重带有最小宽度，接近阈值也能归零。
+    internal var engagement = 1f
+    internal var solidColor = Color.Unspecified
     internal var pressLightState: GlassPressLightState? = null
     private val initialPressLight = pressLight
     val pressLight: GlassPressLightSnapshot? get() = pressLightState?.snapshot() ?: initialPressLight
@@ -187,7 +197,7 @@ internal object GlassMeltMath {
  * 和 `graphicsLayer(block)` 一样，但每次图层变换更新都会通知融球几何重算。
  *
  * 按压缩放 / 拖拽拉伸的玻璃控件请用它代替 `Modifier.graphicsLayer`，否则融球仍按旧位置计算。
- * 传入 [binding] 时只通知该节点；没有现成弧形邻居时不再广播整组。
+ * 单纯缩放且没有活动邻居时不广播整组。
  */
 fun Modifier.glassTransform(block: GraphicsLayerScope.() -> Unit): Modifier = composed {
     val registry = LocalGlassMeltRegistry.current ?: GlassMeltRegistry.shared
@@ -198,7 +208,7 @@ fun Modifier.glassTransform(block: GraphicsLayerScope.() -> Unit): Modifier = co
     }
 }
 
-/** 带明确句柄的形变：无活动融球对时只失效本节点，出现新邻居后再通知整组。 */
+/** 带明确句柄的形变：位移通知本组，孤立缩放只更新本节点的缓存。 */
 fun Modifier.glassTransform(
     binding: GlassMeltBinding?,
     block: GraphicsLayerScope.() -> Unit,
@@ -246,52 +256,75 @@ internal class GlassTransformTracker {
     }
 }
 
-/** 融球几何监听：定向变换重画自己；成对融球时仍接收组内广播。 */
-internal fun Modifier.glassMeltGeometryInvalidator(binding: GlassMeltBinding): Modifier =
-    this then GlassMeltGeometryElement(binding)
+/** 静态玻璃与实色共用定位节点。显式 binding 可能比控件活得久，移除修饰符时也要注销位置。 */
+internal fun Modifier.glassMeltGeometry(
+    binding: GlassMeltBinding,
+    color: Color = Color.Unspecified,
+    shape: Shape? = null,
+): Modifier = this then GlassMeltGeometryElement(binding, color, shape)
 
-private data class GlassMeltGeometryElement(val binding: GlassMeltBinding) :
-    ModifierNodeElement<GlassMeltGeometryNode>() {
-    override fun create(): GlassMeltGeometryNode = GlassMeltGeometryNode(binding)
-    override fun update(node: GlassMeltGeometryNode) = node.updateBinding(binding)
+private data class GlassMeltGeometryElement(
+    val binding: GlassMeltBinding,
+    val color: Color,
+    val shape: Shape?,
+) : ModifierNodeElement<GlassMeltGeometryNode>() {
+    override fun create() = GlassMeltGeometryNode(this)
+    override fun update(node: GlassMeltGeometryNode) = node.update(this)
     override fun InspectorInfo.inspectableProperties() {
-        name = "glassMeltGeometryInvalidator"
+        name = "glassMeltGeometry"
     }
 }
 
-private class GlassMeltGeometryNode(private var binding: GlassMeltBinding) : Modifier.Node(), DrawModifierNode {
+private class GlassMeltGeometryNode(
+    private var element: GlassMeltGeometryElement,
+) : Modifier.Node(), DrawModifierNode, GlobalPositionAwareModifierNode {
     private val listener: () -> Unit = { invalidateDraw() }
-    private var listening = false
-    override fun onAttach() {
-        syncListener()
-    }
-    override fun onDetach() {
-        if (listening) {
-            binding.removeGeometryListener(listener)
-            binding.registry.removeGeometryListener(listener)
-            listening = false
-        }
-    }
-    fun updateBinding(value: GlassMeltBinding) {
-        if (binding === value) return
-        if (listening) {
-            binding.removeGeometryListener(listener)
-            binding.registry.removeGeometryListener(listener)
-        }
-        binding = value
-        listening = false
-        if (isAttached) syncListener()
-    }
-    private fun syncListener() {
-        if (binding.registry.meltActive && !listening) {
-            binding.addGeometryListener(listener)
+    private var coordinates: LayoutCoordinates? = null
+
+    override fun onAttach() = attachBinding()
+
+    private fun attachBinding() {
+        val binding = element.binding
+        binding.entry.updateSolidColor(element.color)
+        // 实色表面自己观察邻居，位移不需要整组重录绘制层。
+        if (element.color == Color.Unspecified && binding.registry.meltActive) {
             binding.registry.addGeometryListener(listener)
-            listening = true
         }
     }
-    override fun ContentDrawScope.draw() {
-        drawContent()
+
+    private fun releaseBinding() {
+        val binding = element.binding
+        binding.registry.removeGeometryListener(listener)
+        binding.entry.clearPosition(coordinates)
     }
+
+    override fun onDetach() {
+        releaseBinding()
+        coordinates = null
+    }
+
+    fun update(value: GlassMeltGeometryElement) {
+        val changed = value.binding !== element.binding ||
+            (value.color == Color.Unspecified) != (element.color == Color.Unspecified)
+        if (changed && isAttached) releaseBinding()
+        element = value
+        if (!isAttached) return
+        if (changed) attachBinding() else value.binding.entry.updateSolidColor(value.color)
+        coordinates?.let { onGloballyPositioned(it) }
+    }
+
+    override fun onGloballyPositioned(coordinates: LayoutCoordinates) {
+        if (!isAttached || !coordinates.isAttached) return
+        this.coordinates = coordinates
+        val entry = element.binding.entry
+        element.shape?.let { shape ->
+            val size = Size(coordinates.size.width.toFloat(), coordinates.size.height.toFloat())
+            entry.updateRadius(shape.meltCornerRadiusPx(size, requireDensity()))
+        }
+        entry.onPositioned(coordinates)
+    }
+
+    override fun ContentDrawScope.draw() = drawContent()
 }
 
 @Stable
@@ -313,7 +346,6 @@ class GlassMeltRegistry internal constructor(internal val config: GlassMeltConfi
     private val geometryListeners = ArrayList<() -> Unit>()
     private var geometryListenerSnapshot: Array<() -> Unit> = emptyArray()
     private var activeNeighborBindings = 0
-    private var activatingNeighborPair = false
 
     internal val meltActive: Boolean
         get() = config.enabled && config.reach.value > 0f && config.maxNeighbors > 0
@@ -339,32 +371,11 @@ class GlassMeltRegistry internal constructor(internal val config: GlassMeltConfi
         }
     }
 
-    /**
-     * 首次成桥时，另一侧此前没收到定向变换；显式失效其效果链并推进缓存版本，
-     * 避免把状态写入留在绘制/观察阶段而晚一帧。
-     */
-    internal fun activateNeighborPair(source: GlassMeltEntry) {
-        // 另一侧同步重算时也会走到这里；只允许本轮第一次激活广播，避免递归。
-        if (activatingNeighborPair) return
-        activatingNeighborPair = true
-        try {
-            version++
-            geometryEpoch++
-            var i = 0
-            while (i < entries.size) {
-                val entry = entries[i++]
-                if (entry !== source) entry.binding?.notifyGeometryListeners()
-            }
-        } finally {
-            activatingNeighborPair = false
-        }
-    }
-
     /** 图层块在绘制期执行，那里写 snapshot state 不会自动通知观察者，所以显式失效本组节点。 */
     internal fun bumpGeometry(positionChanged: Boolean = false) {
-        if (!meltActive || geometryListeners.isEmpty()) return
+        if (!meltActive || (geometryListeners.isEmpty() && entries.isEmpty())) return
         if (!positionChanged && activeNeighborBindings == 0) return
-        geometryEpoch++
+        Snapshot.withoutReadObservation { geometryEpoch++ }
         val snapshot = geometryListenerSnapshot
         for (i in snapshot.indices) snapshot[i]()
     }
@@ -374,14 +385,14 @@ class GlassMeltRegistry internal constructor(internal val config: GlassMeltConfi
     internal fun attach(entry: GlassMeltEntry) {
         if (entry !in entries) {
             entries.add(entry)
-            version++
+            bump()
         }
     }
     internal fun detach(entry: GlassMeltEntry) {
-        if (entries.remove(entry)) version++
+        if (entries.remove(entry)) bump()
     }
     internal fun bump() {
-        version++
+        Snapshot.withoutReadObservation { version++ }
     }
 }
 
@@ -394,6 +405,34 @@ internal class GlassMeltEntry(
     var coordinates: LayoutCoordinates? = null
     var radius = 0f
         private set
+
+    // 实色和玻璃共用位置、分组和筛选规则，但互不作为邻居。
+    var solidColor = Color.Unspecified
+        private set
+
+    fun updateSolidColor(value: Color) {
+        if (solidColor == value) return
+        solidColor = value
+        registry.bump()
+    }
+
+    fun clearPosition(coords: LayoutCoordinates?) {
+        if (coordinates !== coords || coords == null) return
+        coordinates = null
+        pendingMove = false
+        binding?.clearNeighbors()
+        solidColor = Color.Unspecified
+        appearance = null
+        pressLight = null
+        positionedParent = null
+        chainCoordsRef = null
+        chain.clear()
+        mappedCoordsRef = null
+        mappedCommon.fill(null)
+        rectCoordsRef = null
+        rectCacheValid = false
+        registry.bump()
+    }
 
     /** 本节点当前材质外观快照，由 applySoftGlass 上报；邻居融球着色按它混合。 */
     var appearance: GlassMeltAppearance? = null
@@ -415,11 +454,7 @@ internal class GlassMeltEntry(
     /** onGloballyPositioned 上报：布局位置 / 尺寸变了就 bump，让邻居重算。 */
     fun onPositioned(coords: LayoutCoordinates) {
         if (!coords.isAttached) return
-        val rootPosition = try {
-            coords.positionInRoot()
-        } catch (_: Exception) {
-            null
-        }
+        val rootPosition = rootAnchor(coords)
         val unchanged = coordinates === coords && rootPosition != null &&
             positionedRootX == rootPosition.x && positionedRootY == rootPosition.y &&
             positionedWidth == coords.size.width && positionedHeight == coords.size.height &&
@@ -441,6 +476,17 @@ internal class GlassMeltEntry(
         }
         registry.bump()
     }
+    private fun rootAnchor(coords: LayoutCoordinates): Offset? = try {
+        coords.positionInRoot()
+    } catch (_: Exception) {
+        null
+    }
+
+    private var pendingMove = false
+    fun markLayerMove() {
+        pendingMove = solidColor != Color.Unspecified
+    }
+
     private var positionedRootX = Float.NaN
     private var positionedRootY = Float.NaN
     private var positionedWidth = -1
@@ -561,6 +607,7 @@ internal class GlassMeltEntry(
         } catch (_: Exception) {
             return false
         }
+        if (!center.x.isFinite() || !center.y.isFinite()) return false
         val slot = when {
             !mappedValid[0] -> 0
             !mappedValid[1] -> 1
@@ -589,7 +636,7 @@ internal class GlassMeltEntry(
 
     /** 节点自己的图层变换时钟；用于只失效本节点而不广播整组。 */
     fun invalidateTransform() {
-        transformEpoch++
+        Snapshot.withoutReadObservation { transformEpoch++ }
     }
 
     /** 全局 fallback 时钟和本节点定向时钟合并成一个无碰撞缓存键。 */
@@ -600,11 +647,11 @@ internal class GlassMeltEntry(
     }
 
     /**
-     * 实时视觉 rect：读 `boundsInRoot()`（自带位移 / 缩放，供 shader 渲染与拖拽跟手）。
+     * 实时视觉 rect：包含图层位移 / 缩放，排除祖先的裁剪。
      * 融球判定用的布局中心由 `neighbors` 按双方公共祖先坐标逐对换算，避免把自身缩放算进去。
      *
      * 结果只由 (registry.version, geometryEpoch, 坐标对象, 圆角) 决定；绘制层、阴影层、
-     * 效果链同一状态里各取一次，命中时不再重复走 boundsInRoot 的变换链。
+     * 效果链在同一状态下复用结果，避免反复换算根坐标。
      */
     fun currentRect(): MeltRect? {
         val coords = coordinates ?: return null
@@ -624,14 +671,24 @@ internal class GlassMeltEntry(
             return null
         }
         val b = try {
-            coords.boundsInRoot()
+            // 滚到屏幕边缘后可见面积缩小，几何中心和实际缩放不应跟着改变。
+            coords.findRootCoordinates().localBoundingBoxOf(coords, clipBounds = false)
         } catch (_: Exception) {
             rectCacheValid = false
             return null
         }
-        if (b.width <= 1f || b.height <= 1f) {
+        if (!b.isFinite || b.width <= 1f || b.height <= 1f) {
             rectCacheValid = false
             return null
+        }
+        if (pendingMove) {
+            pendingMove = false
+            // 图层位移可能先于 onGloballyPositioned 生效。只认实际读到的锚点，
+            // 若布局回调给出不同位置，仍按正常路径通知，避免漏掉同帧的重新布局。
+            rootAnchor(coords)?.let {
+                positionedRootX = it.x
+                positionedRootY = it.y
+            }
         }
         val sx = (b.width / lw).coerceAtLeast(0.01f)
         val sy = (b.height / lh).coerceAtLeast(0.01f)
@@ -694,42 +751,28 @@ class GlassMeltBinding internal constructor(internal val entry: GlassMeltEntry) 
         entry.binding = this
         registry.attach(entry)
     }
-    private val geometryListeners = ArrayList<() -> Unit>()
-    private var geometryListenerSnapshot: Array<() -> Unit> = emptyArray()
-    internal fun addGeometryListener(listener: () -> Unit) {
-        if (geometryListeners.none { it === listener }) {
-            geometryListeners.add(listener)
-            geometryListenerSnapshot = geometryListeners.toTypedArray()
-        }
-    }
-    internal fun removeGeometryListener(listener: () -> Unit) {
-        if (geometryListeners.remove(listener)) geometryListenerSnapshot = geometryListeners.toTypedArray()
-    }
-    internal fun notifyGeometryListeners() {
-        val snapshot = geometryListenerSnapshot
-        for (i in snapshot.indices) snapshot[i]()
-    }
     internal fun notifyGeometryChanged(positionChanged: Boolean) {
         val current = registry
         if (!current.meltActive) return
-        val hasPairs = current.hasActiveNeighborBindings
-        if (!positionChanged && !hasPairs) return
-        entry.invalidateTransform()
-        if (hasPairs) {
+        // 位移可能随时建立或解除连接，须在两边绘制之前一起失效。
+        // 只有缩放且当前没有邻居时，更新自己的缓存即可。
+        if (positionChanged || current.hasActiveNeighborBindings) {
+            if (positionChanged) entry.markLayerMove()
             current.bumpGeometry(positionChanged)
         } else {
-            notifyGeometryListeners()
+            entry.invalidateTransform()
         }
     }
     internal fun detach() {
-        updateNeighborActivity(false)
-        geometryListeners.clear()
-        geometryListenerSnapshot = emptyArray()
+        clearNeighbors()
         if (entry.binding === this) entry.binding = null
+        registry.detach(entry)
+    }
+    internal fun clearNeighbors() {
+        updateNeighborActivity(false)
         cachedNeighborsVersion = Int.MIN_VALUE
         cachedNeighborsEpoch = Long.MIN_VALUE
         cachedNeighbors = emptyList()
-        registry.detach(entry)
     }
     private var hasActiveNeighbors = false
 
@@ -737,8 +780,6 @@ class GlassMeltBinding internal constructor(internal val entry: GlassMeltEntry) 
         if (hasActiveNeighbors == active) return
         hasActiveNeighbors = active
         registry.updateNeighborActivity(active)
-        // 从“无融球对”首次成桥时，另一侧此前没收到定向变换，需要组级失效一次。
-        if (active) registry.activateNeighborPair(entry)
     }
 
     /**
@@ -766,7 +807,6 @@ class GlassMeltBinding internal constructor(internal val entry: GlassMeltEntry) 
             cachedSelfSx == selfRect.sx && cachedSelfSy == selfRect.sy &&
             cachedSelfLocalHx == selfRect.localHx && cachedSelfLocalHy == selfRect.localHy
         ) {
-            observeNeighborPressLights(cachedNeighbors)
             return cachedNeighbors
         }
 
@@ -782,9 +822,9 @@ class GlassMeltBinding internal constructor(internal val entry: GlassMeltEntry) 
         while (entryIndex < entries.size) {
             val other = entries[entryIndex++]
             if (other === entry || other.registry !== registry) continue
+            if ((other.solidColor == Color.Unspecified) != (entry.solidColor == Color.Unspecified)) continue
 
-            // 快速路径：只定位布局系中心来算间隙，不读 boundsInRoot；绝大多数远离的邻居
-            // 在候选筛选阶段就被排除，没必要为它们构造视觉 rect（boundsInRoot 会走整条变换链）。
+            // 先用布局中心筛掉远处节点，避免为它们逐个计算根坐标下的视觉边界。
             var rect: MeltRect? = null
             var gap = Float.NaN
             var layoutMapped = false
@@ -803,7 +843,7 @@ class GlassMeltBinding internal constructor(internal val entry: GlassMeltEntry) 
                     if (entry.mappedCenterIn(common, selfRect.localHx, selfRect.localHy, version, epoch)) {
                         val selfCx = entry.mappedCenterX
                         val selfCy = entry.mappedCenterY
-                        if (other.mappedCenterIn(common, lw * 0.5f, lh * 0.5f, version, epoch)) {
+                        if (other.mappedCenterIn(common, lw * 0.5f, lh * 0.5f, version, other.geometryCacheKey())) {
                             val otherCx = other.mappedCenterX
                             val otherCy = other.mappedCenterY
                             val selfHx = selfRect.localHx
@@ -832,6 +872,9 @@ class GlassMeltBinding internal constructor(internal val entry: GlassMeltEntry) 
                             layoutMapped = true
                         }
                     }
+                } else {
+                    // 两个独立的 Compose 根或窗口没有共同坐标系。
+                    continue
                 }
             }
             if (!layoutMapped) {
@@ -845,6 +888,14 @@ class GlassMeltBinding internal constructor(internal val entry: GlassMeltEntry) 
             val soft = GlassMeltMath.softness(gap, reach)
             if (soft > 0.05f) {
                 val candidateRect = rect ?: (other.currentRect() ?: continue)
+                // 缩小的实色控件可能仍完全包在底面内。此时连投影都不能按未缩放尺寸提前擦除。
+                if (entry.solidColor != Color.Unspecified && gap < 0f) {
+                    val x = abs(selfRect.cx - candidateRect.cx)
+                    val y = abs(selfRect.cy - candidateRect.cy)
+                    val w = selfRect.hx - candidateRect.hx
+                    val h = selfRect.hy - candidateRect.hy
+                    if ((x <= w && y <= h) || (x <= -w && y <= -h)) continue
+                }
                 var pos = 0
                 while (pos < foundCount && candGaps[pos].compareTo(gap) <= 0) pos++
                 if (pos < maxNeighbors) {
@@ -868,37 +919,87 @@ class GlassMeltBinding internal constructor(internal val entry: GlassMeltEntry) 
         if (foundCount == 0) {
             cachedNeighbors = emptyList()
         } else {
-            val out = ArrayList<GlassMeltNeighbor>(foundCount)
+            // 距离只用于选取最近的几块。平滑并集与运算顺序有关，距离交叉时仍按绘制顺序合并。
+            for (i in 1 until foundCount) {
+                val candidate = candEntries[i]!!
+                val rect = candRects[i]
+                val softness = candSofts[i]
+                var j = i
+                while (j > 0 && candEntries[j - 1]!!.order > candidate.order) {
+                    candEntries[j] = candEntries[j - 1]
+                    candRects[j] = candRects[j - 1]
+                    candSofts[j] = candSofts[j - 1]
+                    j--
+                }
+                candEntries[j] = candidate
+                candRects[j] = rect
+                candSofts[j] = softness
+            }
+            // 组内远处节点移动也会改变版本。实际输入未变时保留列表身份，绘制节点可复用效果链。
+            var changes = if (cachedNeighbors.size == foundCount) null else ArrayList<GlassMeltNeighbor>(foundCount)
             val selfDistScale = 0.5f * (selfRect.sx + selfRect.sy)
             for (i in 0 until foundCount) {
                 val cEntry = candEntries[i]!!
                 val cRect = candRects[i]!!
+                candEntries[i] = null
+                candRects[i] = null
                 // 软度在布局系按 reach 算，shader 的并集场在 root 视觉系里跑：乘两节点共用的视觉缩放
                 // （取双方均值保证两块玻璃算出同一个并集场，桥面分界不露缝）。
                 val pairScale = 0.5f * (selfDistScale + 0.5f * (cRect.sx + cRect.sy))
-                out.add(
+                val dx = cRect.cx - selfRect.cx
+                val dy = cRect.cy - selfRect.cy
+                // 一侧淡入时，先让连接随较透明的一侧长出来。两侧同透明度时保留完整的连接，
+                // 投影擦除也使用这份软度，避免第一帧在不透明表面上挖出整条颈部。
+                val visibility = if (entry.solidColor == Color.Unspecified) 1f else {
+                    val a = entry.solidColor.alpha
+                    val b = cEntry.solidColor.alpha
+                    if (a == b) 1f else min(a, b) / max(a, b)
+                }
+                val softness = candSofts[i] * pairScale * visibility
+                val engagement = (candSofts[i] / (2f * reach)).coerceIn(0f, 1f)
+                val above = cRect.order > selfRect.order
+                val old = cachedNeighbors.getOrNull(i)
+                if (old != null && old.centerX == dx && old.centerY == dy &&
+                    old.halfWidth == cRect.localHx && old.halfHeight == cRect.localHy &&
+                    old.cornerRadius == cRect.radius && old.scaleX == cRect.sx && old.scaleY == cRect.sy &&
+                    old.softness == softness && old.engagement == engagement && old.above == above &&
+                    old.solidColor == cEntry.solidColor && old.appearance === cEntry.appearance &&
+                    old.pressLightState === cEntry.pressLight
+                ) {
+                    changes?.add(old)
+                    continue
+                }
+                if (changes == null) {
+                    changes = ArrayList(foundCount)
+                    for (j in 0 until i) changes.add(cachedNeighbors[j])
+                }
+                changes.add(
                     GlassMeltNeighbor(
                         // 中心偏移是 root px，shader 里先乘自身缩放换算到自身局部系再参与并集
-                        centerX = cRect.cx - selfRect.cx,
-                        centerY = cRect.cy - selfRect.cy,
+                        centerX = dx,
+                        centerY = dy,
                         // 局部布局半宽高：G2 场在邻居自己的未缩放局部系里求值，再按缩放映射
                         halfWidth = cRect.localHx,
                         halfHeight = cRect.localHy,
                         cornerRadius = cRect.radius,
-                        softness = candSofts[i] * pairScale,
-                        above = cRect.order > selfRect.order,
+                        softness = softness,
+                        above = above,
                         scaleX = cRect.sx,
                         scaleY = cRect.sy,
                         distScale = 0.5f * (cRect.sx + cRect.sy),
-                        geometry = cEntry.packedGeometry(cRect.radius, cRect.localHx * 2f, cRect.localHy * 2f),
+                        geometry = if (cEntry.solidColor != Color.Unspecified) noShaderGeometry
+                        else cEntry.packedGeometry(cRect.radius, cRect.localHx * 2f, cRect.localHy * 2f),
                         appearance = cEntry.appearance,
-                    ).also { it.pressLightState = cEntry.pressLight },
+                    ).also {
+                        it.engagement = engagement
+                        it.solidColor = cEntry.solidColor
+                        it.pressLightState = cEntry.pressLight
+                    },
                 )
             }
-            cachedNeighbors = out
+            if (changes != null) cachedNeighbors = changes
         }
         updateNeighborActivity(foundCount > 0)
-        observeNeighborPressLights(cachedNeighbors)
         cachedNeighborsVersion = registry.version
         cachedNeighborsEpoch = entry.geometryCacheKey()
         cachedNeighborsDensity = density
@@ -915,13 +1016,6 @@ class GlassMeltBinding internal constructor(internal val entry: GlassMeltEntry) 
         return cachedNeighbors
     }
 
-    /** 在效果观察 / draw 期读取真实邻居的光斑版本，光斑变化只失效这些节点的 shader。 */
-    private fun observeNeighborPressLights(neighbors: List<GlassMeltNeighbor>) {
-        var i = 0
-        while (i < neighbors.size) {
-            neighbors[i++].pressLightState?.version
-        }
-    }
     private val candEntries = arrayOfNulls<GlassMeltEntry>(4)
     private val candRects = arrayOfNulls<MeltRect>(4)
     private val candGaps = FloatArray(4)
@@ -1059,11 +1153,6 @@ internal fun packNeighborGeometry(radiusPx: Float, width: Float, height: Float):
     out[24] = capBez[0]; out[25] = capBez[1]; out[26] = capBez[2]; out[27] = capBez[3]
     return out
 }
-
-/** 节点令牌：融球节点各自一份 shader 实例（uniform 互不覆盖），由全局自增数生成。 */
-private var meltTokenSeq = 0L
-
-internal fun nextGlassMeltToken(): Long = ++meltTokenSeq
 
 /**
  * 形状的圆角半径（px）：shader 里邻居是圆角矩形场，需要这个半径。

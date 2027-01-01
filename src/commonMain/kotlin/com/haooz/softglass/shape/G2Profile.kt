@@ -1,8 +1,8 @@
 package com.haooz.softglass.shape
 
 import androidx.compose.runtime.Immutable
-import kotlin.math.PI
 import kotlin.math.cos
+import kotlin.math.PI
 import kotlin.math.sin
 import kotlin.math.sqrt
 
@@ -36,6 +36,11 @@ data class G2Profile(
     val arcCurvatureScale: Double,
 ) {
     val baseBezier: CubicBezier by lazy(LazyThreadSafetyMode.PUBLICATION) { createBaseBezier() }
+
+    // 零半径或纯圆弧没有需要压缩的肩部，恰好满高时也不能计算 0 / 0。
+    internal fun fitFraction(halfSide: Double, radius: Double): Double =
+        if (radius <= 0.0 || extendedFraction <= 0.0) 1.0
+        else ((halfSide / radius - 1.0) / extendedFraction).coerceIn(0.0, 1.0)
 
     private fun createBaseBezier(): CubicBezier {
         val arcRadians = PI * 0.5 * arcFraction

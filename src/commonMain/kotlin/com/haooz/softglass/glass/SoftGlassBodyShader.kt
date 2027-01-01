@@ -1,7 +1,9 @@
 package com.haooz.softglass.glass
 
 /** 静态壁纸路径的主体 shader：几何 SDF + 金字塔采样 + 调色 + 倒角剖面与光照。 */
-val SOFT_GLASS_BODY_SHADER = GLASS_SDF + GLASS_MELT + GLASS_LIQUID + """
+val SOFT_GLASS_BODY_SHADER: String by lazy { buildBodyShader(4) }
+
+internal fun buildBodyShader(capacity: Int) = GLASS_SDF + buildGlassMeltShader(capacity, MeltPass.WALLPAPER) + GLASS_LIQUID + """
 uniform float2 uSize;
 uniform float2 uOrigin;
 // 面板中心在绘制层里的坐标：非融球时就是 uSize / 2，融球时绘制层向四周外扩，中心随之后移。
@@ -14,9 +16,9 @@ uniform float4 uTexMap;
 uniform float2 uTexSizeA;
 uniform float2 uTexSizeB;
 uniform float2 uTexSizeCoarse;
-uniform float  uLevelScaleA;
-uniform float  uLevelScaleB;
-uniform float  uLevelScaleCoarse;
+uniform float2 uLevelScaleA;
+uniform float2 uLevelScaleB;
+uniform float2 uLevelScaleCoarse;
 uniform float  uBlendT;
 uniform float  uBackdropGain;
 
@@ -195,7 +197,7 @@ half4 main(float2 fragCoord) {
     }
 
     float3 refractionCol;
-    if (inner) {
+    if (inner || (uLiquid0.x <= 0.5 && uThicknessPx < 0.5)) {
         refractionCol = sampleLevel(texPx);
     } else if (uLiquid0.x > 0.5) {
         refractionCol = sampleLiquid(texPx, texK, p, halfSize, nrm, sd);
@@ -203,7 +205,6 @@ half4 main(float2 fragCoord) {
         float ior = uIOR + 0.2 * uHit;
         float3 refractDir = miRefract(float3(0.0, 0.0, -1.0), normal, 1.0 / ior);
         float refractThickness = mix((uThicknessPx - uEdgePx) * 2.0, uThicknessPx * 2.0, w);
-        refractThickness *= step(0.5, uThicknessPx);
         refractionCol = sampleLevel(texPx + refractDir.xy * refractThickness * texK);
     }
     // 亮度增益只作用于采样色：金字塔保持按原壁纸烘焙，改亮度不必重建采样源
@@ -214,20 +215,21 @@ half4 main(float2 fragCoord) {
     if (inner) {
         materialRgb = refractionCol;
     } else {
-        float2 refractXY = 2.0 * normal.z * normal.xy;
-        float3 reflectionCol = sampleLevel(
-            texPx + refractXY * (uReflectOffsetPx * (1.0 - w) * texK)
-        ) * uBackdropGain;
+        float3 reflectionCol = refractionCol;
+        if (uReflectOffsetPx != 0.0 || uThicknessPx >= 0.5 || uLiquid0.x > 0.5) {
+            float2 refractXY = 2.0 * normal.z * normal.xy;
+            reflectionCol = sampleLevel(texPx + refractXY * (uReflectOffsetPx * (1.0 - w) * texK)) * uBackdropGain;
+        }
         materialRgb = mix(refractionCol, reflectionCol, (1.0 - nmlZ) * uReflStrength * edgeGate);
         materialRgb = addLight(materialRgb, reflectionCol, (1.0 - w) * uReflLighten * edgeGate);
     }
 
-    float3 bigCol = sampleCoarse(texPx) * uBackdropGain;
+    float3 bigCol = uBodyDensity > 0.0 ? sampleCoarse(texPx) * uBackdropGain : float3(0.0);
 
     float4 glassMaterial = processGlassColor(materialRgb, bigCol);
 
     float tEdge = smoothstep(0.0, 1.0, (fragCoord.y - (uPanelCenter.y - halfSize.y)) / max(uSize.y, 1.0));
-    glassMaterial.rgb += tEdge * tEdge * uInnerBottom;
+    glassMaterial.rgb += glassMeltBottom(p, nearSide, tEdge * tEdge) * uInnerBottom;
 
     if (!inner && uEdgeHighlight > 0.5) {
         float4 lit = processLighting(glassMaterial, normal, x, uLightFalloff);
@@ -238,7 +240,7 @@ half4 main(float2 fragCoord) {
         glassMaterial = pow(glassMaterial, float4(uColorPow));
     }
     glassMaterial.rgb = mix(clamp(glassMaterial.rgb, float3(0.0), float3(1.0)), uGlassColor.rgb, uUnshade);
-    float baseAlpha = uAlpha * finalAlpha;
+    float baseAlpha = uAlpha * glassMeltAlpha(finalAlpha, sd, nrm);
     if (uMeltCount > 0.5) {
         glassMaterial.a *= glassMeltCover(p, reach, baseAlpha, selfSd, nearSide);
     }
@@ -266,9 +268,9 @@ uniform float4 uTexMap;
 uniform float2 uTexSizeA;
 uniform float2 uTexSizeB;
 uniform float2 uTexSizeCoarse;
-uniform float  uLevelScaleA;
-uniform float  uLevelScaleB;
-uniform float  uLevelScaleCoarse;
+uniform float2 uLevelScaleA;
+uniform float2 uLevelScaleB;
+uniform float2 uLevelScaleCoarse;
 uniform float  uBlendT;
 uniform float  uBackdropGain;
 
@@ -382,7 +384,7 @@ half4 main(float2 fragCoord) {
     if (deepInterior) {
         float2 texPx = (uOrigin + fragCoord) * uTexMap.xy + uTexMap.zw;
         float3 refractionCol = sampleLevel(texPx) * uBackdropGain;
-        float3 bigCol = sampleCoarse(texPx) * uBackdropGain;
+        float3 bigCol = uBodyDensity > 0.0 ? sampleCoarse(texPx) * uBackdropGain : float3(0.0);
         float4 glassMaterial = processGlassColor(refractionCol, bigCol);
         float tEdge = smoothstep(0.0, 1.0, (fragCoord.y - (uPanelCenter.y - halfSize.y)) / max(uSize.y, 1.0));
         glassMaterial.rgb += tEdge * tEdge * uInnerBottom;
@@ -430,13 +432,12 @@ half4 main(float2 fragCoord) {
     }
 
     float3 refractionCol;
-    if (inner) {
+    if (inner || uThicknessPx < 0.5) {
         refractionCol = sampleLevel(texPx);
     } else {
         float ior = uIOR + 0.2 * uHit;
         float3 refractDir = miRefract(float3(0.0, 0.0, -1.0), normal, 1.0 / ior);
         float refractThickness = mix((uThicknessPx - uEdgePx) * 2.0, uThicknessPx * 2.0, w);
-        refractThickness *= step(0.5, uThicknessPx);
         refractionCol = sampleLevel(texPx + refractDir.xy * refractThickness * texK);
     }
     refractionCol *= uBackdropGain;
@@ -445,15 +446,16 @@ half4 main(float2 fragCoord) {
     if (inner) {
         materialRgb = refractionCol;
     } else {
-        float2 refractXY = 2.0 * normal.z * normal.xy;
-        float3 reflectionCol = sampleLevel(
-            texPx + refractXY * (uReflectOffsetPx * (1.0 - w) * texK)
-        ) * uBackdropGain;
+        float3 reflectionCol = refractionCol;
+        if (uReflectOffsetPx != 0.0 || uThicknessPx >= 0.5) {
+            float2 refractXY = 2.0 * normal.z * normal.xy;
+            reflectionCol = sampleLevel(texPx + refractXY * (uReflectOffsetPx * (1.0 - w) * texK)) * uBackdropGain;
+        }
         materialRgb = mix(refractionCol, reflectionCol, (1.0 - nmlZ) * uReflStrength);
         materialRgb = addLight(materialRgb, reflectionCol, (1.0 - w) * uReflLighten);
     }
 
-    float3 bigCol = sampleCoarse(texPx) * uBackdropGain;
+    float3 bigCol = uBodyDensity > 0.0 ? sampleCoarse(texPx) * uBackdropGain : float3(0.0);
     float4 glassMaterial = processGlassColor(materialRgb, bigCol);
 
     float tEdge = smoothstep(0.0, 1.0, (fragCoord.y - (uPanelCenter.y - halfSize.y)) / max(uSize.y, 1.0));

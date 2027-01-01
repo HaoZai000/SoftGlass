@@ -1,17 +1,18 @@
 package com.haooz.softglass.melt
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
-import androidx.compose.runtime.Stable
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.withFrameNanos
-import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import kotlin.math.abs
@@ -63,14 +64,13 @@ private object BudSprings {
 /**
  * 水滴链的时间常量，与 liquid-glass 的 BUD 一致：
  * 先等 117ms 让主体给出反应，第一颗再晚 50ms，后面每颗错开 20ms；
- * 每颗从第一颗的位置出发（一半路程处起步），从 0.35 大小长到 1；
+ * 后续水滴从上一颗的当前圆心出发，从 0.35 大小长到 1；
  * 软度在出场初段张开、贴近终点前收细，断开成独立圆球时 k ≈ 0。
  */
 private object Bud {
     const val wait = 0.117f
     const val lead = 0.05f
     const val stagger = 0.02f
-    const val from = 0.5f
     const val seed = 0.35f
     const val grown = 0.55f
     const val grownStep = 0.05f
@@ -83,6 +83,7 @@ private object Bud {
      * 平滑缩到 0.72 后保持大小，让扩张中的主体面板先把它盖住再消失。
      */
     const val collapseMinScale = 0.72f
+    const val resumeDuration = 0.18f
 }
 
 /**
@@ -93,18 +94,25 @@ private object Bud {
  */
 @Stable
 class GlassBudState internal constructor(
-    val count: Int,
+    count: Int,
     initialPanelWidthPx: Float,
     initialPanelHeightPx: Float,
     initialGapPx: Float,
     val collapseInPlace: Boolean = false,
 ) {
+    val count: Int = count.coerceIn(0, 4)
+
+    // 原地收回期间可能再次展开，记住切换瞬间的位置和大小，避免跳到终点或重新播出场延时。
+    private class Pose(val offset: Float, val scale: Float, val progress: Float)
+    private var poses: Array<Pose>? = null
+    private var resumeTime = Bud.resumeDuration
+
     /** 主体面板宽（px）。面板宽度动画期间可逐帧更新，不重建状态、不打断水滴弹簧。 */
-    var panelWidthPx: Float = initialPanelWidthPx
+    var panelWidthPx: Float = initialPanelWidthPx.takeIf { it.isFinite() && it >= 0f } ?: 0f
         private set
-    var panelHeightPx: Float = initialPanelHeightPx
+    var panelHeightPx: Float = initialPanelHeightPx.takeIf { it.isFinite() && it >= 0f } ?: 0f
         private set
-    var gapPx: Float = initialGapPx
+    var gapPx: Float = initialGapPx.takeIf { it.isFinite() } ?: 0f
         private set
 
     /** 收回时冻结停靠位置（用于面板宽度同步变化，避免水滴跟着面板边缘漂移）。 */
@@ -129,6 +137,9 @@ class GlassBudState internal constructor(
         gapPx: Float,
         restOffsetX: Float = 0f,
     ) {
+        if (!panelWidthPx.isFinite() || !panelHeightPx.isFinite() || panelWidthPx < 0f || panelHeightPx < 0f ||
+            !gapPx.isFinite() || !restOffsetX.isFinite()
+        ) return
         if (this.panelWidthPx == panelWidthPx &&
             this.panelHeightPx == panelHeightPx &&
             this.gapPx == gapPx &&
@@ -139,7 +150,7 @@ class GlassBudState internal constructor(
         this.gapPx = gapPx
         this.restOffsetX = restOffsetX
         recompute()
-        version++
+        Snapshot.withoutReadObservation { version++ }
     }
 
     /**
@@ -149,13 +160,14 @@ class GlassBudState internal constructor(
      * 让主体形变时水滴与右侧按钮保持原位、不被拖动。
      */
     fun updatePanelTransform(scaleX: Float, scaleY: Float, tx: Float, ty: Float) {
+        if (!scaleX.isFinite() || !scaleY.isFinite() || !tx.isFinite() || !ty.isFinite()) return
         if (panelScaleX == scaleX && panelScaleY == scaleY && panelTx == tx && panelTy == ty) return
         panelScaleX = scaleX
         panelScaleY = scaleY
         panelTx = tx
         panelTy = ty
         recompute()
-        version++
+        Snapshot.withoutReadObservation { version++ }
     }
 
     /** 按压 / 拖拽水滴本体：缩放围绕水滴圆心，位移按 px 作用在水滴与图标上。 */
@@ -165,6 +177,9 @@ class GlassBudState internal constructor(
         translationX: Float,
         translationY: Float,
     ) {
+        if (!scaleX.isFinite() || !scaleY.isFinite() || !translationX.isFinite() || !translationY.isFinite() ||
+            scaleX <= 0f || scaleY <= 0f
+        ) return
         if (interactionScaleX == scaleX &&
             interactionScaleY == scaleY &&
             interactionTx == translationX &&
@@ -175,19 +190,19 @@ class GlassBudState internal constructor(
         interactionTx = translationX
         interactionTy = translationY
         recompute()
-        version++
+        Snapshot.withoutReadObservation { version++ }
     }
 
     /** 展开（水滴冒出）/ 收回。由 rememberGlassBudState 同步传入的 expanded。 */
     var expanded: Boolean = false
         internal set
     private val bodySpring = Spring()
-    private val dropSprings = Array(count.coerceIn(0, 4)) { Spring() }
+    private val dropSprings = Array(this.count) { Spring() }
     private var budClock = 0f
     private var closing = 0f
     // 逐帧清空复用，避免动画期间每帧新建两个列表（列表内容只在同帧绘制中读取）
-    private val dropsCache = ArrayList<GlassDrop>(count.coerceIn(0, 4))
-    private val ridesCache = ArrayList<GlassDropRide>(count.coerceIn(0, 4))
+    private val dropsCache = ArrayList<GlassDrop>(this.count)
+    private val ridesCache = ArrayList<GlassDropRide>(this.count)
 
     /** 当前水滴列表（shader uniform 用）；会订阅 [version]。 */
     internal fun frameDrops(): List<GlassDrop> {
@@ -217,6 +232,8 @@ class GlassBudState internal constructor(
     /** 直接把状态摆到目标位置（首帧 / 减少动效场景）。 */
     internal fun snapTo(target: Boolean) {
         expanded = target
+        poses = null
+        resumeTime = Bud.resumeDuration
         bodySpring.x = if (target) 1f else 0f
         bodySpring.v = 0f
         budClock = if (target) 10f else 0f
@@ -226,9 +243,24 @@ class GlassBudState internal constructor(
             s.v = 0f
         }
         recompute()
-        version++
+        Snapshot.withoutReadObservation { version++ }
     }
     internal fun syncExpanded(value: Boolean) {
+        if (expanded == value) return
+        if (collapseInPlace && dropsCache.isNotEmpty()) {
+            val interactionScale = 0.5f * (interactionScaleX + interactionScaleY)
+            poses = Array(count) { i ->
+                val ride = ridesCache[i]
+                Pose(ride.dx - interactionTx, ride.scale / interactionScale, ride.out)
+            }
+            if (value) {
+                budClock = Bud.wait + Bud.lead + (dropsCache.size - 1) * Bud.stagger
+                resumeTime = 0f
+            }
+        } else {
+            poses = null
+            resumeTime = Bud.resumeDuration
+        }
         expanded = value
     }
 
@@ -237,6 +269,10 @@ class GlassBudState internal constructor(
         val apart = expanded
         var moving = false
         if (apart) budClock += dt else budClock = 0f
+        if (apart && resumeTime < Bud.resumeDuration) {
+            resumeTime += dt
+            if (resumeTime >= Bud.resumeDuration) poses = null else moving = true
+        }
 
         // 主体弹簧：给水滴让位的时钟与 liquid-glass 的 budBody 同一条
         if (stepSpring(bodySpring, if (apart) 1f else 0f, if (apart) BudSprings.body else BudSprings.back, dt)) {
@@ -256,13 +292,12 @@ class GlassBudState internal constructor(
             if (closing != closingTarget) moving = true
         }
         recompute()
-        version++
+        Snapshot.withoutReadObservation { version++ }
         return moving
     }
     private fun recompute() {
         val r = radius
         val softBase = panelHeightPx * Bud.softness
-        val firstRest = restX(0)
         // 第一颗水滴的起点：圆心在面板右端内侧、半径刚好与面板边缘相切。
         // d=0 时它完全藏在面板轮廓里，随后一边长大一边向停靠位移动，
         // 从面板端头鼓出一颗水珠、拉出颈部再断开成独立圆球（不是原地缩放 + 淡入）。
@@ -272,7 +307,10 @@ class GlassBudState internal constructor(
         drops.clear()
         rides.clear()
         val shrinkInPlace = collapseInPlace && !expanded
+        val resume = GlassMeltMath.smooth(0f, Bud.resumeDuration, resumeTime)
+        var previousX = originX
         val interactionScale = 0.5f * (interactionScaleX + interactionScaleY)
+        val sAvg = 0.5f * (panelScaleX + panelScaleY)
         for (i in 0 until count) {
             val d = dropSprings[i].x.coerceIn(0f, 1f + Bud.overshoot)
             val layoutRest = restX(i)
@@ -282,13 +320,22 @@ class GlassBudState internal constructor(
                 1f,
                 GlassMeltMath.smooth(0f, min(1f, Bud.grown + i * Bud.grownStep), d),
             )
-            // 原地收回：圆心固定在冻结的停靠位，按弹簧进度平滑缩到最小安全尺寸，
-            // 不再缩进玻璃倒角高亮带；余下的消失交给主体面板扩张盖住。
-            val collapseScale =
-                Bud.collapseMinScale + (1f - Bud.collapseMinScale) * GlassMeltMath.clamp01(d)
-            val size = (if (shrinkInPlace) collapseScale else normalSize) * interactionScale
-            val start = if (i == 0) originX else lerpF(firstRest, rest, Bud.from)
-            val x = (if (shrinkInPlace) rest else lerpF(start, rest, d)) + interactionTx
+            val pose = poses?.get(i)
+            var scale = normalSize
+            var center = lerpF(previousX, rest, d)
+            if (shrinkInPlace) {
+                // 展开中途收回时可能还没长到最小安全尺寸，不能反向放大。
+                val start = pose?.scale ?: 1f
+                val progress = (d / (pose?.progress ?: 1f).coerceAtLeast(0.001f)).coerceIn(0f, 1f)
+                scale = lerpF(min(start, Bud.collapseMinScale), start, progress)
+                center = rest + (pose?.offset ?: 0f)
+            } else if (pose != null) {
+                center = lerpF(layoutRest + pose.offset, center, resume)
+                scale = lerpF(pose.scale, scale, resume)
+            }
+            previousX = center
+            val size = scale * interactionScale
+            val x = center + interactionTx
             val y = interactionTy
             // 图标在主体图层之外（不跟随主体缩放），位移仍按未变换的布局坐标。
             rides.add(
@@ -299,24 +346,22 @@ class GlassBudState internal constructor(
                     out = GlassMeltMath.clamp01(d),
                 ),
             )
-            if (d > 0.001f) {
+            // 近乎折叠的主体没有可用的逆变换，禁止把水滴放大成巨幅离屏图层。
+            if (d > 0.001f && r > 0f && panelScaleX > 0.01f && panelScaleY > 0.01f) {
                 val soft = softBase *
                     GlassMeltMath.smooth(0f, 0.15f, d) *
                     (1f - GlassMeltMath.smooth(0.8f, 1f, d)) *
                     (1f - Bud.closingFade * closing)
                 // 抵消主体图层变换：主体按压放大 / 拖动时水珠原地不动
-                val sx = panelScaleX.coerceAtLeast(1e-3f)
-                val sy = panelScaleY.coerceAtLeast(1e-3f)
-                val sAvg = 0.5f * (sx + sy)
                 drops.add(
                     GlassDrop(
-                        x = (x - panelTx) / sx,
-                        y = (y - panelTy) / sy,
+                        x = (x - panelTx) / panelScaleX,
+                        y = (y - panelTy) / panelScaleY,
                         radius = r * size / sAvg,
                         softness = (soft / sAvg).coerceAtLeast(1e-3f),
-                        // 局部系里按轴向反除主体缩放：图层乘回 sx/sy 后屏幕空间仍是正圆
-                        radiusX = r * size / sx,
-                        radiusY = r * size / sy,
+                        // 抵消主体的缩放，保留水滴自身的按压拉伸。
+                        radiusX = r * scale * interactionScaleX / panelScaleX,
+                        radiusY = r * scale * interactionScaleY / panelScaleY,
                     ),
                 )
             }
@@ -353,9 +398,11 @@ fun rememberGlassBudState(
     }
     // 面板尺寸变化（搜索框展开/收起宽度动画）时只更新几何，不重建状态：
     // 水滴弹簧继续跑，停靠位跟着面板边缘平滑移动。
-    SideEffect { state.updateGeometry(panelWidthPx, panelHeightPx, gapPx, restOffsetX) }
-    LaunchedEffect(state, expanded) {
+    SideEffect {
         state.syncExpanded(expanded)
+        state.updateGeometry(panelWidthPx, panelHeightPx, gapPx, restOffsetX)
+    }
+    LaunchedEffect(state, expanded) {
         var last = 0L
         var moving = true
         while (moving) {

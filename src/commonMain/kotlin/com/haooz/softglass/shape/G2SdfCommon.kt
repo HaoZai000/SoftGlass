@@ -30,8 +30,16 @@ void g2CubicHit(float2 q, float2 p0, float2 p1, float2 p2, float2 p3,
     tan = (d3 * t + d2) * t + c1;
 }
 
+// 三次贝塞尔位于控制点凸包内。点到包围盒的距离下界已不小于最优解时，无需迭代。
+bool g2CanImprove(float2 q, float2 a, float2 b, float2 c, float2 d, float best) {
+    float2 lo = min(min(a, b), min(c, d));
+    float2 hi = max(max(a, b), max(c, d));
+    float2 delta = q - clamp(q, lo, hi);
+    return dot(delta, delta) < best;
+}
+
 void g2Offer(float2 q, float2 hit, float2 n, inout float best, inout float2 bq, inout float2 bn) {
-    float d = length(q - hit);
+    float d = dot(q - hit, q - hit);
     if (d < best) { best = d; bq = hit; bn = n; }
 }
 """

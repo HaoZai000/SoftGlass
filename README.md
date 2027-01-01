@@ -22,13 +22,15 @@ Compose Multiplatform 的柔光玻璃渲染引擎：采样、折射、连续圆�
 
 ## 二、安装
 
+通过 JitPack 引入 `0.1.16`。
+
 ```kotlin
 repositories {
     maven("https://jitpack.io")
 }
 
 dependencies {
-    implementation("com.github.HaoZai000.SoftGlass:softglass:0.1.15")
+    implementation("com.github.HaoZai000.SoftGlass:softglass:0.1.16")
 }
 ```
 
@@ -116,9 +118,10 @@ fun Screen() {
 
 | 参数 | 作用 |
 |---|---|
-| `recordKey` | 被录制内容的指纹；未变时跳过重录，`null` 表示每帧都录 |
+| `recordKey` | 内容指纹。默认 `null` 表示没有指纹，首次绘制、尺寸或修饰符参数变化时录制 |
 | `mustRecord` | 指纹稳定但滚动 / 动画仍在改像素时，强制重录的谓词 |
-| `recordScale` | 录制分辨率比例（0.1–1），纯采样层可降到 1 以下省 blit 面积 |
+| `recordScale` | 录制分辨率比例（0.1–1）。仅改变采样层的分辨率，回调和上屏内容仍使用布局尺寸 |
+| `alwaysRecord` | 在每次绘制时重新录制。用于无法用指纹或谓词描述的动态内容，默认关闭 |
 
 ### 2. 玻璃表面 `drawBackdrop`
 
@@ -146,7 +149,7 @@ fun Modifier.drawBackdrop(
 | `shape` | 裁剪与投影共用的唯一轮廓来源 |
 | `effects` | 效果链，按书写顺序叠加 |
 | `shadow` | 投影；`{ null }` 关闭 |
-| `layerBlock` | 节点自身的图层变换，同时也作为采样层的逆变换依据 |
+| `layerBlock` | 节点自身的图层变换。采样端用两个布局节点的相对变换还原背景位置 |
 | `onDrawSurface` | 采样层之上的额外绘制（描边、渐变、按压高光） |
 | `onDrawBackdrop` | 接管采样层的绘制：`{ drawSource -> …drawSource()… }`，可先做偏移 |
 | `melt` | 是否参与融球（默认 false 关闭；需要融球的组件显式传 true） |
@@ -172,7 +175,7 @@ effects = {
 }
 ```
 
-`runtimeShaderEffect` 的 `key` 是着色器程序的缓存键，**只按 key 命中**：同 key 复用同一份编译结果，第二次传入的 `shaderString` 会被忽略（改了源码就得换 key，否则跑的还是旧程序）。不希望上层接管时，也可以直接用 `Modifier.softGlass(...)` 走壁纸金字塔路径（见第 9 节）。
+`runtimeShaderEffect` 在内置效果链中按着色器源码复用编译结果，每次生成渲染效果时保留当次参数。`key` 保留用于调用兼容，传固定的效果名即可，尺寸和外扩量通过 uniform 更新。静态壁纸可直接用 `Modifier.softGlass(...)` 走金字塔路径（见第 9 节）。
 
 ### 4. 投影
 
@@ -325,9 +328,11 @@ Box(
 
 **按需开启**：融球默认关闭，需要融球的柔光组件显式传 `melt = true`（`drawBackdrop`）或
 `meltEnabled = true`（`softGlass`）。开启后，参与融球的组件间隙 **小于 `reach`（默认 8dp）** 时，
-轮廓、倒角、折射与高光会像两滴水一样融成一个身体，分开到 8dp 及以上保持原样。相互重叠的层
-（弹窗盖面板、按钮嵌在卡片里）不参与融合，只融真正相邻的；孤立玻璃没有邻居时走原 shader 路径与外扩量，
-零额外开销。
+轮廓、倒角、折射与高光随距离连续过渡。孤立的玻璃沿用没有邻居的着色器与外扩量。
+
+**每个叠放的页面或弹窗各用一个 `GlassMeltGroup`。** 遮住的控件仍可能保留布局坐标。
+同组内部分重叠的控件可以融合，互相包含或交叠超过较小布局面积的 85% 时跳过。
+例如引导页打开设置面板时，给两层分别分组可以防止上下两个返回键连在一起。
 
 融球判定按**布局几何**（布局尺寸与还原掉缩放后的中心）算间隙，**不响应缩放**：整页被缩放到 0.5 时
 按钮间距不会因为视觉压缩被误判为靠近；缩放只影响渲染形状随图层一起等比缩放。
@@ -356,19 +361,14 @@ GlassMeltGroup(config = GlassMeltConfig(enabled = false)) { ... }   // 子树内
 | `Modifier.softGlass(..., melt, bud, meltEnabled)` | 壁纸路径 `meltEnabled` 默认 false，传 true 才参与融球（内部用 `composed` 取句柄），`melt` 可显式传入；`bud` 为水滴链 |
 | `Modifier.glassTransform { ... }` | 同 `graphicsLayer`，但通知融球几何重算（拖拽位移必须用它；缩放不参与判定） |
 
-工作机制（都在 shader 的同一个并集 SDF 上算）：
+玻璃表面的绘制过程
 
-- 是否成桥由布局间隙与 `reach` 判定（忽略 graphicsLayer 缩放）；渲染时并集场在 root 像素系里算：
-  每块玻璃带自己的视觉缩放 `uSelfXform` / `uMeltXform`（来自实时 `boundsInRoot()`），
-  邻居在自己的未缩放局部系里求 G2 再按缩放映射到 root，两块玻璃算出的并集场逐像素一致，缩放时桥面随图层一起缩放。
-- 自身 G2 场、水滴圆与邻居玻璃场做 smooth-min（`mix(a,b,h) - k·h·(1-h)`），梯度按同一权重混合且**保持原长不归一化**：
-  颈部中心是并集场的鞍点，两侧法线反向、加权和趋近 0 —— 表面斜率本来就该收拢到正前方，
-  这样折射与高光顺着曲率平滑过渡，不会在颈部钉出尖折痕。`k` 随间隙在 `reach` 内平滑衰减，间隙到 0 时最粗。
-- 邻居**不用圆角矩形近似**：每邻居上传 28 个 float 的 G2 几何（与自己同一份 `G2FieldCache`），
-  两块玻璃算出的并集场逐像素一致；只有真能影响并集的像素（round-box 早退判断）才解邻居的精确场。
-- 分界：每块只画离自己更近的半边；上层在分界线 ±fade 带内 `smoothstep` 交叉淡入，下层多压 2px 盖住缝，
-  所以桥面分界处没有拼缝。每个节点独立 shader 实例（缓存键加令牌），uniform 互不覆盖。
-- 绘制层按 `reach/2 + 4px` 外扩，采样层同步放开 clamp（`uMeltBleed`），桥面 / 水滴能采到面板外的真实内容。
+- 按公共祖先坐标下的布局间隙筛选邻居。按压缩放不改变触发范围，实际桥面会跟随位移和缩放。计算视觉边界时忽略祖先裁剪，滚到屏幕边缘的控件仍保留原本的中心和大小。
+- 每块玻璃在自身局部坐标中计算 G2 距离，再换算到根坐标。先按包围盒估计距离下界，可能影响轮廓、颜色或高光的像素才精算。最近的四个邻居按稳定顺序合并，拖动改变远近排序时不会突然改变合并顺序。
+- 主体、水滴与邻居以 smooth-min 求并集。间隙不超过 `0.9 × reach` 时软度 `k` 取最大值，随后平滑降到零。颈部两侧的法线相抵时保留渐变的实际长度，折射与高光随之变平。
+- 相邻表面在分界带内交叉淡入，底层按上层覆盖率补偿透明度。实时玻璃还将不同的底色、局部纵向渐变和按压光斑过渡到邻居，接近阈值时逐步减小影响。
+- 采样层保留模糊所需的边距。输出范围根据每次合并最多外扩 `k/4` 的上界、交界羽化和水滴实际长短轴计算。右侧水滴只增大必要的宽度，远离连接的像素沿用面板原有的取样范围。
+- 同组移动会重新检查邻居。仅当本节点的几何、邻居参数、光源、水滴或效果输入改变时，才需要重建实时效果链。投影节点按需缓存自己的遮罩程序，释放节点时一并释放。
 
 **水滴链**（搜索框末端冒出的圆水滴）：
 
@@ -390,6 +390,29 @@ Icon(..., Modifier.glassBudRide(bud, index = 0))
 弹簧用闭式解（`stepSpring`，阻尼 / 欠阻尼两分支 + 收敛阈值），参数与 liquid-glass 的搜索框一致：
 主体让位 `ω=9, ζ=0.6`，水滴出 `ω=10.8, ζ=0.75` / 回 `ω=31.46, ζ=1`，依次延迟 `0.117s` 起步、间隔 `0.05s`；
 每颗水滴的软度按冒出进度 `smooth(0,0.15,d)·(1-smooth(0.8,1,d))` 衰减，停稳后与主体分开成独立圆球（与参考实现一致）。
+
+#### 无材质融球
+
+从 `0.1.16` 开始，实色控件可单独使用 `solidMeltSurface`。下面两个控件相距 4dp，共用默认触发范围 8dp。
+
+```kotlin
+import com.haooz.softglass.melt.GlassMeltGroup
+import com.haooz.softglass.melt.solidMeltSurface
+
+@Composable
+fun SolidActions() {
+    GlassMeltGroup {
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            Box(Modifier.size(96.dp, 48.dp).solidMeltSurface(Color(0xFF285DA8)))
+            Box(Modifier.size(48.dp).solidMeltSurface(Color(0xFF137D72)))
+        }
+    }
+}
+```
+
+实色路径沿原有 G2 轮廓补画矢量连接，不读取背景，也不需要运行时着色器。同色不透明的相邻控件由一侧绘制连接。不透明的大底面保持原色，小控件在连接处向底色过渡。需要双侧分色时，沿共同分界线做透明度补偿。组内其他控件移动时，几何和颜色未变的连接沿用上次的路径和画笔。实色与玻璃各自配对，`melt = false` 可让单个控件退出。传入 `bud` 可沿用水滴链，`budColor` 默认为主体色。单独的背景层可用 `clipContent = false` 省去内容裁剪。
+
+同时支持两种材质的控件可调用 `com.haooz.softglass.backdrop.drawMeltSurface`。传入 `solidColor = Color.Unspecified` 使用玻璃，传入实际颜色就会跳过背景采样和效果链。该入口默认开启融球，原有 `drawBackdrop` 的默认值保持关闭。外部使用 `glassShadow` 时，两层应共享同一个 `rememberGlassMeltBinding()` 并关闭自带投影。
 
 ### 11. 按压高光
 
@@ -423,7 +446,7 @@ Icon(..., Modifier.glassBudRide(bud, index = 0))
 1. **采样层不能采样自己。** 玻璃节点必须画在它所采样的 `layerBackdrop` 之外（同级兄弟或更外层）。包进被录制的那棵子树，录制时玻璃会采到正在录的这一层，画面变成自反馈的糊团或全黑；`recordLayer` 只 `runCatching` 吞异常，**不会报错**，所以症状是画面对不上而不是崩溃。
 2. **投影画在节点边界之外。** 祖先若有 `graphicsLayer { alpha }` 的进出场动画，必须设 `compositingStrategy = CompositingStrategy.ModulateAlpha`；默认 `Auto` 会走离屏合成并按 bounds 把整圈投影裁掉。
 3. **几何只有一个来源：G2 场。** 裁剪用的 Path、shader 里的距离场（`glassSd`：角部解三次贝塞尔最近点，胶囊端头走 `capsuleEndSd`）、倒角带宽度与法线、折射位移、方向光高光带、`continuousBorder` 的描边，全部由同一套 G2 参数给出——角部是「肩部贝塞尔 → 圆弧 → 肩部贝塞尔」，不是把圆角当标准圆弧近似。所以要守的是三件事：
-   - 两条渲染路径必须传同一个半径与尺寸：`drawBackdrop` 靠 Path 裁剪，`Modifier.softGlass` 靠 shader 自己 `sd > 0` 裁剪，参数不一致就会在边界露出一圈。
+   - 两条渲染路径必须传同一个半径与尺寸：纯模糊按形状裁剪。玻璃着色器已计算同一 G2 边缘时会跳过第二次裁剪，参数不一致就会在边界露出一圈。
    - `Modifier.softGlass` 的场固定按 `Continuity.Default` 求（`G2FieldCache` 不接自定义 continuity），自定义 `Continuity` 只在 Path / 裁剪侧生效。
    - 别把胶囊换回原生 `Outline.Rounded`：半径吃满短边时轮廓是「肩部贝塞尔 + 90° 圆弧」，原生给的是半圆，两者不重合。
 4. **lambda 按引用比较。** `drawBackdrop` 的 `effects` / `layerBlock` / `onDrawSurface` / `onDrawBackdrop` 走引用相等：每次重组新建 lambda 都会被判定为变更新，进而 `invalidateDrawCache()` 重建效果链（`RenderEffect` 重新组装、`runtimeShaderEffect` 重灌 uniform）；`layerBackdrop` 的 `mustRecord` 是引用比较，一变就 `markNeedsRecord()` 重录采样层。需要的地方用 `remember` 包住。`shape` 比的是 lambda 产出的 `Shape` 值（`Continuous*` 实现了 `equals`），但 `equals` 与 `hashCode` 都会再调一次 lambda，别在里面做重活。

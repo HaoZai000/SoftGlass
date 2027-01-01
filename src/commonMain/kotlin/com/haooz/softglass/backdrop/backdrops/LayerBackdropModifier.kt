@@ -1,16 +1,16 @@
 package com.haooz.softglass.backdrop.backdrops
 
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
-import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.graphics.Matrix
+import androidx.compose.ui.layout.findRootCoordinates
 import androidx.compose.ui.layout.LayoutCoordinates
-import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.node.DrawModifierNode
 import androidx.compose.ui.node.GlobalPositionAwareModifierNode
-import androidx.compose.ui.node.ModifierNodeElement
 import androidx.compose.ui.node.invalidateDraw
+import androidx.compose.ui.node.ModifierNodeElement
 import androidx.compose.ui.platform.InspectorInfo
 import androidx.compose.ui.unit.IntSize
 import com.haooz.softglass.internal.recordLayer
@@ -90,6 +90,8 @@ private class LayerBackdropNode(
     private var needsRecord = true
     private var recordedW = 0
     private var recordedH = 0
+    private val previous = Matrix()
+    private val current = Matrix()
 
     fun markNeedsRecord() {
         needsRecord = true
@@ -103,21 +105,29 @@ private class LayerBackdropNode(
         if (shouldRecord) {
             needsRecord = true
             val rs = recordScale
+            val logicalSize = size
+            val recordedSize = IntSize(
+                (w * rs).roundToInt().coerceAtLeast(1),
+                (h * rs).roundToInt().coerceAtLeast(1),
+            )
+            val sx = if (w > 0) recordedSize.width.toFloat() / w else 1f
+            val sy = if (h > 0) recordedSize.height.toFloat() / h else 1f
             val recorded = recordLayer(
                 this@LayerBackdropNode,
                 backdrop.graphicsLayer,
-                size = IntSize(
-                    (w * rs).roundToInt().coerceAtLeast(1),
-                    (h * rs).roundToInt().coerceAtLeast(1),
-                ),
+                size = recordedSize,
             ) {
                 val canvas = drawContext.canvas
                 if (rs != 1f) {
+                    // GraphicsLayer.record 已替换 DrawScope.size。只缩放画布，回调仍按布局尺寸绘制。
+                    val previous = drawContext.size
                     canvas.save()
                     try {
-                        canvas.scale(rs, rs)
+                        drawContext.size = logicalSize
+                        canvas.scale(sx, sy)
                         backdrop.onDraw(this@draw)
                     } finally {
+                        drawContext.size = previous
                         canvas.restore()
                     }
                 } else {
@@ -128,16 +138,12 @@ private class LayerBackdropNode(
                 needsRecord = false
                 recordedW = w
                 recordedH = h
-                backdrop.recordedScale = rs
-                backdrop.contentVersion++
-                if (backdrop.contentOnlyCapture) {
-                    if (rs != 1f) {
-                        withTransform({ scale(1f / rs, 1f / rs, Offset.Zero) }) {
-                            drawLayer(backdrop.graphicsLayer)
-                        }
-                    } else {
-                        drawLayer(backdrop.graphicsLayer)
-                    }
+                backdrop.recordedScaleX = sx
+                backdrop.recordedScaleY = sy
+                // 录制端只负责发布版本。若订阅自己的写入，alwaysRecord 会在静止页面反复重录。
+                Snapshot.withoutReadObservation { backdrop.contentVersion++ }
+                if (backdrop.contentOnlyCapture && rs == 1f) {
+                    drawLayer(backdrop.graphicsLayer)
                     return
                 }
             }
@@ -146,16 +152,18 @@ private class LayerBackdropNode(
     }
 
     override fun onGloballyPositioned(coordinates: LayoutCoordinates) {
-        if (!coordinates.isAttached) return
-        val prev = backdrop.layerCoordinates
-        val changed = prev == null ||
-            prev.isAttached != coordinates.isAttached ||
-            prev.positionInWindow() != coordinates.positionInWindow() ||
-            prev.size != coordinates.size
-        if (changed) backdrop.layerCoordinates = coordinates
+        if (!isAttached || !coordinates.isAttached) return
+        val replaced = backdrop.layerCoordinates !== coordinates
+        if (replaced) backdrop.layerCoordinates = coordinates
+        if (!coordinates.findRootCoordinates().readBackdropTransform(coordinates, current)) return
+        if (!previous.values.contentEquals(current.values)) {
+            previous.setFrom(current)
+            if (!replaced) backdrop.moved()
+        }
     }
 
     override fun onDetach() {
         backdrop.layerCoordinates = null
+        needsRecord = true
     }
 }

@@ -1,9 +1,9 @@
 package com.haooz.softglass.shape
 
 import androidx.compose.runtime.Immutable
-import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.min
+import kotlin.math.PI
 import kotlin.math.sin
 
 /** 默认圆角：圆弧 + 两段三次贝塞尔，G2 曲率连续。 */
@@ -14,13 +14,20 @@ data class G2Continuity(
 ) : AdvancedContinuity() {
 
     // 圆角有足够空间时，八段肩部共享同一条单位曲线。只有受挤压或参数不同才重新求解。
-    private fun shoulder(extension: Double, arc: Double, curvature: Double): CubicBezier =
+    internal fun shoulder(extension: Double, arc: Double, curvature: Double): CubicBezier =
         if (extension == profile.extendedFraction && arc == profile.arcFraction &&
             curvature == profile.bezierCurvatureScale && curvature == profile.arcCurvatureScale
         ) {
             profile.baseBezier
         } else {
             G2Profile(extension, arc, curvature, curvature).baseBezier
+        }
+
+    internal fun capsuleShoulder(extension: Double): CubicBezier =
+        if (extension == capsuleProfile.extendedFraction && capsuleProfile.arcCurvatureScale == 1.0) {
+            capsuleProfile.baseBezier
+        } else {
+            G2Profile(extension, capsuleProfile.arcFraction, capsuleProfile.bezierCurvatureScale, 1.0).baseBezier
         }
 
     override fun createStandardRoundedRectanglePathSegments(
@@ -36,14 +43,14 @@ data class G2Continuity(
         val ext = profile.extendedFraction
         val capExt = capsuleProfile.extendedFraction
 
-        val ratioTLV = ((centerY / topLeft - 1.0) / ext).coerceIn(0.0, 1.0)
-        val ratioTLH = ((centerX / topLeft - 1.0) / ext).coerceIn(0.0, 1.0)
-        val ratioTRH = ((centerX / topRight - 1.0) / ext).coerceIn(0.0, 1.0)
-        val ratioTRV = ((centerY / topRight - 1.0) / ext).coerceIn(0.0, 1.0)
-        val ratioBRV = ((centerY / bottomRight - 1.0) / ext).coerceIn(0.0, 1.0)
-        val ratioBRH = ((centerX / bottomRight - 1.0) / ext).coerceIn(0.0, 1.0)
-        val ratioBLH = ((centerX / bottomLeft - 1.0) / ext).coerceIn(0.0, 1.0)
-        val ratioBLV = ((centerY / bottomLeft - 1.0) / ext).coerceIn(0.0, 1.0)
+        val ratioTLV = profile.fitFraction(centerY, topLeft)
+        val ratioTLH = profile.fitFraction(centerX, topLeft)
+        val ratioTRH = profile.fitFraction(centerX, topRight)
+        val ratioTRV = profile.fitFraction(centerY, topRight)
+        val ratioBRV = profile.fitFraction(centerY, bottomRight)
+        val ratioBRH = profile.fitFraction(centerX, bottomRight)
+        val ratioBLH = profile.fitFraction(centerX, bottomLeft)
+        val ratioBLV = profile.fitFraction(centerY, bottomLeft)
 
         val ratioTL = min(ratioTLV, ratioTLH)
         val ratioTR = min(ratioTRH, ratioTRV)
@@ -220,13 +227,13 @@ data class G2Continuity(
 
     override fun createHorizontalCapsulePathSegments(width: Double, height: Double): PathSegments {
         val radius = height * 0.5
-        val ratioH = ((width * 0.5 / radius - 1.0) / capsuleProfile.extendedFraction).coerceIn(0.0, 1.0)
+        val ratioH = capsuleProfile.fitFraction(width * 0.5, radius)
         val extFracH = capsuleProfile.extendedFraction * ratioH
         val offsetH = -radius * extFracH
         // 端头圆弧按 1/radius 画（arcCurvatureScale = 1），肩部贝塞尔须收在同一曲率上，
         // 否则弧与贝塞尔交界出现曲率跳变。
         val arcFrac = capsuleProfile.arcFraction
-        val bezierH = G2Profile(extFracH, arcFrac, capsuleProfile.bezierCurvatureScale, 1.0).baseBezier * radius
+        val bezierH = capsuleShoulder(extFracH) * radius
 
         val arcRad = PI * 0.5 * arcFrac
         val bezRad = (PI * 0.5 - arcRad) * 0.5
@@ -283,11 +290,11 @@ data class G2Continuity(
 
     override fun createVerticalCapsulePathSegments(width: Double, height: Double): PathSegments {
         val radius = width * 0.5
-        val ratioV = ((height * 0.5 / radius - 1.0) / capsuleProfile.extendedFraction).coerceIn(0.0, 1.0)
+        val ratioV = capsuleProfile.fitFraction(height * 0.5, radius)
         val extFracV = capsuleProfile.extendedFraction * ratioV
         val offsetV = -radius * extFracV
         val arcFrac = capsuleProfile.arcFraction
-        val bezierV = G2Profile(extFracV, arcFrac, capsuleProfile.bezierCurvatureScale, 1.0).baseBezier * radius
+        val bezierV = capsuleShoulder(extFracV) * radius
 
         val arcRad = PI * 0.5 * arcFrac
         val bezRad = (PI * 0.5 - arcRad) * 0.5

@@ -85,10 +85,10 @@ internal fun GlassRuntimeShader.applySelfLightUniforms(light: GlassPressLightSna
  * 融球投影只消费几何场：只写邻居形状、水滴和自变换，
  * 不上传邻居外观、按压光源与分界参数。
  */
-internal fun GlassRuntimeShader.applyMeltGeometryUniforms(frame: GlassMeltUniforms?) {
+internal fun GlassRuntimeShader.applyMeltGeometryUniforms(frame: GlassMeltUniforms?, neighborCapacity: Int = 4) {
     val state = (this as? MeltUniformHost)?.meltUniformState
     val neighbors = frame?.neighbors
-    val count = (neighbors?.size ?: 0).coerceAtMost(4)
+    val count = (neighbors?.size ?: 0).coerceAtMost(neighborCapacity)
     setFloatUniform("uMeltCount", count.toFloat())
     setFloatUniform(
         "uSelfXform",
@@ -103,7 +103,7 @@ internal fun GlassRuntimeShader.applyMeltGeometryUniforms(frame: GlassMeltUnifor
     ) {
         val prevMask = state?.neighborActiveMask ?: 0
         val initialized = state?.neighborInitialized == true
-        for (i in 0 until 4) {
+        for (i in 0 until neighborCapacity) {
             val n = neighbors?.getOrNull(i)
             if (i < count && n != null) {
                 setFloatUniform(meltBoxUniformNames[i], n.centerX, n.centerY, n.halfWidth, n.halfHeight)
@@ -112,7 +112,7 @@ internal fun GlassRuntimeShader.applyMeltGeometryUniforms(frame: GlassMeltUnifor
                     n.cornerRadius.coerceAtLeast(0f),
                     n.softness.coerceAtLeast(1e-3f),
                     if (n.above) 1f else 0f,
-                    0f,
+                    n.engagement,
                 )
                 setFloatUniform(meltXformUniformNames[i], n.scaleX, n.scaleY, n.distScale, 0f)
                 if (state == null || state.neighborGeometryRefs[i] !== n.geometry) {
@@ -187,92 +187,21 @@ internal fun GlassRuntimeShader.applyMeltUniforms(
     // frame == null 时整组 uniform 都回落默认值；已经灌过默认值的 shader 上重复灌 60+ 个值纯属浪费
     if (frame == null && state != null && state.defaultsApplied) return
     val neighbors = frame?.neighbors
-    val count = (neighbors?.size ?: 0).coerceAtMost(4)
-    setFloatUniform("uMeltCount", count.toFloat())
-    setFloatUniform(
-        "uSelfXform",
-        frame?.selfScaleX ?: 1f,
-        frame?.selfScaleY ?: 1f,
-        frame?.selfDistScale ?: 1f,
-        0f,
-    )
-    val activeMask = (1 shl count) - 1
-    if (state == null || !state.neighborInitialized ||
-        activeMask != 0 || state.neighborActiveMask != 0
-    ) {
-        val prevMask = state?.neighborActiveMask ?: 0
-        val initialized = state?.neighborInitialized == true
-        for (i in 0 until capacity) {
-            val n = neighbors?.getOrNull(i)
-            if (i < count && n != null) {
-                // box.xy = 邻居中心 root 偏移；box.zw = 邻居未缩放的局部布局半宽高
-                setFloatUniform(meltBoxUniformNames[i], n.centerX, n.centerY, n.halfWidth, n.halfHeight)
-                setFloatUniform(
-                    meltShapeUniformNames[i],
-                    n.cornerRadius.coerceAtLeast(0f),
-                    n.softness.coerceAtLeast(1e-3f),
-                    if (n.above) 1f else 0f,
-                    0f,
-                )
-                setFloatUniform(meltXformUniformNames[i], n.scaleX, n.scaleY, n.distScale, 0f)
-                if (state == null || state.neighborGeometryRefs[i] !== n.geometry) {
-                    uploadNeighborGeometry(i, n.geometry)
-                    if (state != null) state.neighborGeometryRefs[i] = n.geometry
-                }
-                val appearance = n.appearance ?: selfAppearance ?: defaultMeltAppearance
-                if (state == null || state.neighborAppearanceRefs[i] !== appearance) {
-                    uploadNeighborAppearance(i, appearance)
-                    if (state != null) state.neighborAppearanceRefs[i] = appearance
-                }
-            } else if (!initialized || (prevMask and (1 shl i)) != 0) {
-                // 未写过初值、或上一次这个槽是活动的（现在要清回默认）
-                setFloatUniform(meltBoxUniformNames[i], 0f, 0f, 1f, 1f)
-                setFloatUniform(meltShapeUniformNames[i], 0f, 1f, 0f, 0f)
-                setFloatUniform(meltXformUniformNames[i], 1f, 1f, 1f, 0f)
-                val appearance = selfAppearance ?: defaultMeltAppearance
+    val count = (neighbors?.size ?: 0).coerceAtMost(capacity)
+    applyMeltGeometryUniforms(frame, capacity)
+    val sameLook = selfAppearance != null && (0 until count).all { i ->
+        val other = neighbors?.getOrNull(i)?.appearance
+        other == null || other == selfAppearance
+    }
+    if (supportsLookSame) setFloatUniform("uMeltLookSame", if (sameLook) 1f else 0f)
+    if (!supportsLookSame || !sameLook) {
+        // 内置程序的同材质分支只读自身，邻居变成异色后再补写当前活动槽。
+        for (i in 0 until count) {
+            val appearance = neighbors?.getOrNull(i)?.appearance ?: selfAppearance ?: defaultMeltAppearance
+            if (state == null || state.neighborAppearanceRefs[i] !== appearance) {
                 uploadNeighborAppearance(i, appearance)
                 if (state != null) state.neighborAppearanceRefs[i] = appearance
             }
-        }
-        if (state != null) {
-            state.neighborInitialized = true
-            state.neighborActiveMask = activeMask
-        }
-    }
-    val drops = frame?.drops
-    val dropCount = (drops?.size ?: 0).coerceAtMost(4)
-    setFloatUniform("uDropCount", dropCount.toFloat())
-    val dropMask = (1 shl dropCount) - 1
-    if (state == null || !state.dropInitialized ||
-        dropMask != 0 || state.dropActiveMask != 0
-    ) {
-        val prevMask = state?.dropActiveMask ?: 0
-        val initialized = state?.dropInitialized == true
-        for (i in 0 until 4) {
-            val d = drops?.getOrNull(i)
-            if (i < dropCount && d != null) {
-                setFloatUniform(
-                    dropUniformNames[i],
-                    d.x,
-                    d.y,
-                    d.radius.coerceAtLeast(0f),
-                    d.softness.coerceAtLeast(1e-3f),
-                )
-                setFloatUniform(
-                    dropRUniformNames[i],
-                    d.radiusX.coerceAtLeast(0f),
-                    d.radiusY.coerceAtLeast(0f),
-                    0f,
-                    0f,
-                )
-            } else if (!initialized || (prevMask and (1 shl i)) != 0) {
-                setFloatUniform(dropUniformNames[i], 0f, 0f, 0f, 0f)
-                setFloatUniform(dropRUniformNames[i], 0f, 0f, 0f, 0f)
-            }
-        }
-        if (state != null) {
-            state.dropInitialized = true
-            state.dropActiveMask = dropMask
         }
     }
     // 自己的光斑直接用自己的局部坐标；邻居的光斑按邻居索引对齐，供 shader 用外观权重淡入淡出。
@@ -299,23 +228,6 @@ internal fun GlassRuntimeShader.applyMeltUniforms(
     }
     setFloatUniform("uMeltFade", frame?.fadePx ?: 0f)
     setFloatUniform("uMeltBleed", bleedPx.coerceAtLeast(0f))
-    if (supportsLookSame) {
-        // 邻居外观与自身一致时 shader 直接走 glassSelfLook()：加权和恒等于自身材质。
-        var lookSame = frame != null && selfAppearance != null
-        if (lookSame && count > 0) {
-            val self = selfAppearance!!
-            var i = 0
-            while (i < count) {
-                val n = neighbors?.getOrNull(i)
-                if (n != null && (n.appearance ?: self) != self) {
-                    lookSame = false
-                    break
-                }
-                i++
-            }
-        }
-        setFloatUniform("uMeltLookSame", if (lookSame) 1f else 0f)
-    }
     if (state != null) state.defaultsApplied = frame == null
 }
 

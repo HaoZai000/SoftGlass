@@ -5,14 +5,14 @@ import com.haooz.softglass.internal.LiveShaderBuildScope
 import com.haooz.softglass.internal.LiveShaderVariant
 import com.haooz.softglass.platform.GlassRuntimeShader
 import com.haooz.softglass.shape.G2FieldCache
-import kotlin.math.PI
 import kotlin.math.cos
+import kotlin.math.PI
 import kotlin.math.pow
 import kotlin.math.sqrt
 
 /** σ（屏幕 px）→ Compose BlurEffect 半径；两条采样路的模糊量单位不同。 */
 fun glassBlurRadiusForSigma(sigmaPx: Float): Float =
-    if (sigmaPx <= 0f) 0f else (sigmaPx - 0.5f) / 0.57735f
+    if (!sigmaPx.isFinite() || sigmaPx <= 0.5f) 0f else (sigmaPx - 0.5f) / 0.57735f
 
 internal fun smooth5Vertical(x: Float): Float {
     var t = 0.5f + 0.5f * sqrt(x.coerceIn(0f, 1f))
@@ -56,16 +56,15 @@ fun GlassRuntimeShader.applySoftGlass(
     density: Float = GlassEnvironment.density,
     padding: Float = LiveShaderBuildScope.panelPadding,
 ) {
-    if (!(width > 0f) || !(height > 0f) || width.isNaN() || height.isNaN()) return
+    if (!width.isFinite() || !height.isFinite() || width <= 0f || height <= 0f) return
     // 外扩按整像素落地，与 DrawBackdrop 里建采样层时同一口径
     val pad = padding.coerceAtLeast(0f).toInt().toFloat()
     // 面板在采样层里的矩形：没外扩时就是整层，外扩后贴在中间
     val rect = shapeRectPx?.takeIf { it.size >= 4 }
-        ?: floatArrayOf(pad, pad, pad + width, pad + height)
-    val shapeLeft = rect[0]
-    val shapeTop = rect[1]
-    val shapeRight = rect[2]
-    val shapeBottom = rect[3]
+    val shapeLeft = rect?.get(0) ?: pad
+    val shapeTop = rect?.get(1) ?: pad
+    val shapeRight = rect?.get(2) ?: (pad + width)
+    val shapeBottom = rect?.get(3) ?: (pad + height)
     val half = minOf(shapeRight - shapeLeft, shapeBottom - shapeTop).coerceAtLeast(1f) * 0.5f
     val edgePx = style.edgeWidth
     val refractionOn = style.refractionScale > 0f
@@ -95,7 +94,7 @@ fun GlassRuntimeShader.applySoftGlass(
     // 标量配置合并进 uCfg0..6 / uLiquid0..1：Android RuntimeShader 的 uniform 数有上限。
     val lens = style.liquidLens
     val liquidOn = style.liquidRefraction && refractionOn
-    val liquidInnerX = liquidBandLimitRatio(style.edgePow)
+    val liquidInnerX = if (liquidOn) liquidBandLimitRatio(style.edgePow) else 0f
     val liquidHeight = (lens.refractionHeight.value * density)
         .coerceAtMost(liquidInnerX * style.edgeWidth)
         .coerceAtLeast(1f)
@@ -181,8 +180,8 @@ fun GlassRuntimeShader.applySoftGlass(
     val gc = style.glassColor
     setFloatUniform("uGlassColor", gc.red, gc.green, gc.blue, style.glassColorMix)
 
-    val appearance = style.toGlassMeltAppearance()
-    LiveShaderBuildScope.recordAppliedAppearance(appearance)
+    val appearance = if (LiveShaderBuildScope.shareAppearance) style.toGlassMeltAppearance() else null
+    if (appearance != null) LiveShaderBuildScope.recordAppliedAppearance(appearance)
 
     // 融球：不在融球组且没有水滴时 frame 为 null，uniform 全部归零，shader 走原路径。
     // 融球开启时 uMeltBleed = 采样层外扩量，允许桥面 / 水滴采到面板外那一圈真实内容。

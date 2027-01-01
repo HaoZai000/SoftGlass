@@ -2,69 +2,74 @@ package com.haooz.softglass.backdrop
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.compositionLocalOf
-import androidx.compose.ui.geometry.Offset
-import com.haooz.softglass.backdrop.backdrops.LayerBackdrop
-import androidx.compose.runtime.staticCompositionLocalOf
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.Modifier
+import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.GraphicsLayerScope
-import androidx.compose.ui.graphics.Outline
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.ContentDrawScope
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.drawscope.clipPath
-import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.GraphicsLayerScope
 import androidx.compose.ui.graphics.layer.CompositingStrategy
-import androidx.compose.ui.graphics.layer.GraphicsLayer
 import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.graphics.layer.GraphicsLayer
+import androidx.compose.ui.graphics.Matrix
+import androidx.compose.ui.graphics.Outline
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.layout.findRootCoordinates
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.Measurable
 import androidx.compose.ui.layout.MeasureResult
 import androidx.compose.ui.layout.MeasureScope
-import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.node.CompositionLocalConsumerModifierNode
 import androidx.compose.ui.node.currentValueOf
 import androidx.compose.ui.node.DrawModifierNode
 import androidx.compose.ui.node.GlobalPositionAwareModifierNode
+import androidx.compose.ui.node.invalidateDraw
 import androidx.compose.ui.node.LayoutModifierNode
 import androidx.compose.ui.node.ModifierNodeElement
-import androidx.compose.ui.node.ObserverModifierNode
-import androidx.compose.ui.node.invalidateDraw
-import androidx.compose.ui.node.requireDensity
 import androidx.compose.ui.node.observeReads
+import androidx.compose.ui.node.ObserverModifierNode
+import androidx.compose.ui.node.requireDensity
 import androidx.compose.ui.node.requireGraphicsContext
 import androidx.compose.ui.platform.InspectorInfo
 import androidx.compose.ui.unit.Constraints
-import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
+import com.haooz.softglass.backdrop.backdrops.LayerBackdrop
+import com.haooz.softglass.backdrop.backdrops.readBackdropTransform
 import com.haooz.softglass.backdrop.shadow.Shadow
 import com.haooz.softglass.backdrop.shadow.ShadowElement
+import com.haooz.softglass.glass.drawBounds
 import com.haooz.softglass.glass.GlassMeltAppearance
 import com.haooz.softglass.glass.GlassMeltUniforms
 import com.haooz.softglass.glass.GlassPressLightState
 import com.haooz.softglass.internal.LiveShaderBuildScope
-import com.haooz.softglass.internal.ShapeProvider
 import com.haooz.softglass.internal.recordLayer
+import com.haooz.softglass.internal.ShapeProvider
 import com.haooz.softglass.melt.GlassBudState
 import com.haooz.softglass.melt.GlassMeltBinding
-import com.haooz.softglass.melt.GlassTransformTracker
+import com.haooz.softglass.melt.GlassMeltNeighbor
 import com.haooz.softglass.melt.GlassMeltRegistry
+import com.haooz.softglass.melt.glassTransform
+import com.haooz.softglass.melt.GlassTransformTracker
 import com.haooz.softglass.melt.LocalGlassMeltRegistry
 import com.haooz.softglass.melt.meltCornerRadiusPx
-import com.haooz.softglass.melt.nextGlassMeltToken
+import com.haooz.softglass.melt.rememberGlassMeltBinding
+import com.haooz.softglass.melt.solidMeltSurface
 import com.haooz.softglass.platform.isRenderEffectSupported
 import com.haooz.softglass.platform.isRuntimeShaderEffectSupported
+import com.haooz.softglass.platform.retainsChildLayers
+import com.haooz.softglass.shape.Continuity
+import com.haooz.softglass.shape.ContinuousRoundedRectangle
 import kotlin.math.abs
-import kotlin.math.ceil
-import kotlin.math.max
-import kotlin.math.min
 
 private val DefaultShadow = { Shadow.Default }
 
@@ -93,13 +98,11 @@ fun Modifier.drawBackdrop(
     /** 与同一控件的 [glassMeltShadow] 共用；传入后由调用方负责挂载生命周期。 */
     meltBinding: GlassMeltBinding? = null,
 ): Modifier {
-    val registry = if (melt) LocalGlassMeltRegistry.current ?: GlassMeltRegistry.shared else null
+    val registry = if (melt && meltBinding == null) LocalGlassMeltRegistry.current ?: GlassMeltRegistry.shared else null
     val ownedBinding = if (registry != null) remember(registry) { GlassMeltBinding(registry.newEntry()) } else null
     val binding = if (melt) meltBinding ?: ownedBinding else null
     val ownsBinding = meltBinding == null
-    // layerBlock 既是采样层的逆变换来源，也是节点自身的图层变换（按钮随滚动渐显靠 alpha、
-    // 按压拉伸靠 scaleX/scaleY）。包一层玻璃几何时钟：图层块每跑一次（拖拽改 scale 时逐帧），
-    // 就通知所有融球节点按最新 boundsInRoot 重算邻居。
+    // 采样变换直接取自布局坐标。图层的位移或拉伸同时需要通知融球邻居。
     val base = if (layerBlock != null) {
         val tracker = remember { GlassTransformTracker() }
         graphicsLayer {
@@ -124,6 +127,39 @@ fun Modifier.drawBackdrop(
         pressLight = pressLight,
         ownsBinding = ownsBinding,
     )
+}
+
+/**
+ * 带材质开关的融球控件。传入 [solidColor] 直接绘制实色表面，传 [Color.Unspecified] 使用玻璃链。
+ * [onDrawSurface] 只负责额外的按压蒙层等，两条路径都在内容之前、形状内部绘制。
+ */
+@Composable
+fun Modifier.drawMeltSurface(
+    backdrop: GlassBackdrop,
+    shape: () -> Shape,
+    effects: GlassEffectScope.() -> Unit,
+    solidColor: Color,
+    shadow: (() -> Shadow?)? = DefaultShadow,
+    layerBlock: (GraphicsLayerScope.() -> Unit)? = null,
+    onDrawSurface: (DrawScope.() -> Unit)? = null,
+    melt: Boolean = true,
+    meltBinding: GlassMeltBinding? = null,
+    bud: GlassBudState? = null,
+): Modifier {
+    if (solidColor == Color.Unspecified) {
+        return drawBackdrop(
+            backdrop, shape, effects, shadow, layerBlock, onDrawSurface,
+            melt = melt, bud = bud, meltBinding = meltBinding,
+        )
+    }
+    val binding = if (melt && solidColor.alpha > 0f) meltBinding ?: rememberGlassMeltBinding() else null
+    val base = if (layerBlock != null) glassTransform(binding, layerBlock) else this
+    val surface = if (shadow == null) base else {
+        base.then(ShadowElement(ShapeProvider(shape), shadow, binding, solidBud = bud))
+    }
+    return surface.solidMeltSurface(
+        solidColor, shape(), meltBinding = binding, melt = binding != null, bud = bud,
+    ).then(if (onDrawSurface != null) Modifier.drawBehind(onDrawSurface) else Modifier)
 }
 
 private class DrawBackdropElement(
@@ -151,10 +187,12 @@ private class DrawBackdropElement(
         node.onDrawBackdrop = onDrawBackdrop
         val bindingChanged = node.meltBinding !== meltBinding
         if (bindingChanged) {
+            node.clearMeltPosition()
             if (node.ownsBinding) node.meltBinding?.detach()
             node.meltBinding = meltBinding
             node.ownsBinding = ownsBinding
             if (node.linked && node.ownsBinding) meltBinding?.attach()
+            meltBinding?.entry?.updateSolidColor(Color.Unspecified)
         }
         node.bud = bud
         if (bindingChanged || node.pressLight !== pressLight) {
@@ -225,38 +263,57 @@ private class DrawBackdropNode(
     }
     private var graphicsLayer: GraphicsLayer? = null
     private var clipPathCache: Path? = null
-    private var clipPathRadius = Float.NaN
-    private var clipPathW = Float.NaN
-    private var clipPathH = Float.NaN
+    private var clipRoundRect: RoundRect? = null
     private var layoutCoordinates: LayoutCoordinates? = null
     private var lastSource: LayoutCoordinates? = null
-    private var lastDelta: Offset? = null
-    private var lastWindowX = Float.NaN
-    private var lastWindowY = Float.NaN
+    private val lastPlacement = Matrix()
     private var lastSize = IntSize.Zero
-    private var padding by mutableFloatStateOf(0f)
+    private var padding = 0f
+    private var shaderClipsBackdrop = false
+    private var outputBounds: Rect? = null
+    private var extraRight = 0
 
     /** 是否挂在树上（Modifier.Node 的生命周期回调配对用）。 */
     var linked: Boolean = false
         private set
-    private var geometryBinding: GlassMeltBinding? = null
+    private var meltCoordinates: LayoutCoordinates? = null
     private var geometryRegistry: GlassMeltRegistry? = null
 
-    /** 融球节点各自的 shader 实例令牌：同尺寸节点的邻居 / 水滴 uniform 不会互相覆盖。 */
-    private val meltToken: Long = nextGlassMeltToken()
-    private var lastMeltRadius = 0f
+    private var lastNeighbors: List<GlassMeltNeighbor> = emptyList()
+    private var meltScaleX = 1f
+    private var meltScaleY = 1f
+    private var effectsDirty = true
+    private var recordedSource: LayerBackdrop? = null
+    private var recordedVersion = 0
+    private var recordedScaleX = 1f
+    private var recordedScaleY = 1f
+    private val recordedTransform = Matrix()
+    private val sampleTransform = Matrix()
+    private var recordedSize = IntSize.Zero
+    private var recordedPadding = 0
     private val sourceBlock: DrawScope.() -> Unit = {
         with(backdrop) {
             drawBackdrop(density = effectScope, coordinates = layoutCoordinates, layerBlock = layerBlock)
         }
     }
+    private fun DrawScope.drawSource() {
+        val custom = onDrawBackdrop
+        if (custom != null) custom(this, sourceBlock) else sourceBlock()
+    }
     private val recordBackdropBlock: DrawScope.() -> Unit = {
         val canvas = drawContext.canvas
         val pad = padding.toInt().toFloat()
         if (pad != 0f) canvas.translate(pad, pad)
-        val custom = onDrawBackdrop
-        if (custom != null) custom(this, sourceBlock) else sourceBlock()
-        if (pad != 0f) canvas.translate(-pad, -pad)
+        try {
+            val source = backdrop
+            if (source is LayerBackdrop && onDrawBackdrop == null) {
+                with(source) { drawAt(sampleTransform) }
+            } else {
+                drawSource()
+            }
+        } finally {
+            if (pad != 0f) canvas.translate(-pad, -pad)
+        }
     }
     private val drawBackdropLayer: DrawScope.() -> Unit = drawBackdropLayer@{
         val layer = graphicsLayer
@@ -264,25 +321,37 @@ private class DrawBackdropNode(
 
         // 无效果、无外扩时直接在当前 canvas 采样，不建离屏层。
         if (layer == null || (padding == 0f && layer.renderEffect == null)) {
-            val canvas = drawContext.canvas
-            canvas.save()
-            canvas.clipRect(0f, 0f, size.width, size.height)
-            with(backdrop) {
-                drawBackdrop(density = effectScope, coordinates = layoutCoordinates, layerBlock = layerBlock)
-            }
-            canvas.restore()
+            clipRect { drawSource() }
             return@drawBackdropLayer
         }
-        recordLayer(
-            this@DrawBackdropNode,
-            layer,
-            size = IntSize(
-                size.width.toInt() + padding.toInt() * 2,
-                size.height.toInt() + padding.toInt() * 2,
-            ),
-            block = recordBackdropBlock,
-        )
-        layer.topLeft = if (padding != 0f) IntOffset(-padding.toInt(), -padding.toInt()) else IntOffset.Zero
+        val pad = padding.toInt()
+        val extent = IntSize(size.width.toInt() + pad * 2 + extraRight, size.height.toInt() + pad * 2)
+        // 自定义绘制回调可能读取任意快照，只有直接采样图层才可复用。
+        val source = if (onDrawBackdrop == null) backdrop as? LayerBackdrop else null
+        val version = source?.contentVersion ?: 0
+        if (source != null && !source.updateTransform(layoutCoordinates, sampleTransform)) return@drawBackdropLayer
+        // Android 硬件画布录下的是子 RenderNode 的引用。首帧后只换背景内容无需重录采样指令。
+        val changed = recordedVersion != version &&
+            (recordedVersion == 0 || !drawContext.canvas.retainsChildLayers())
+        if (source == null || recordedSource !== source || changed ||
+            recordedScaleX != source.recordedScaleX || recordedScaleY != source.recordedScaleY ||
+            recordedSize != extent || recordedPadding != pad ||
+            !recordedTransform.values.contentEquals(sampleTransform.values)
+        ) {
+            recordedSource = null
+            // 失败时不回放上一帧的内容，下次绘制仍会重试。
+            if (!recordLayer(this@DrawBackdropNode, layer, extent, recordBackdropBlock)) return@drawBackdropLayer
+            layer.topLeft = IntOffset(-pad, -pad)
+            recordedVersion = version
+            if (source != null) {
+                recordedTransform.setFrom(sampleTransform)
+                recordedScaleX = source.recordedScaleX
+                recordedScaleY = source.recordedScaleY
+            }
+            recordedSize = extent
+            recordedPadding = pad
+            recordedSource = source
+        }
         drawLayer(layer)
     }
     override fun MeasureScope.measure(
@@ -296,56 +365,30 @@ private class DrawBackdropNode(
     }
     override fun ContentDrawScope.draw() {
         backdrop.contentVersion
-        if (effectScope.update(this)) observeEffects()
-        // Android 12 / 12L 能模糊，但没有负责融球、水滴和按压光轮廓的运行时着色器。
-        // 保留外扩采样，在合成时按控件轮廓裁掉多余的模糊区域。
-        if ((meltBinding == null && bud == null && pressLight == null) ||
-            !isRuntimeShaderEffectSupported()
-        ) {
+        val geometryChanged = updateMeltGeometry(density)
+        if (effectScope.update(this) || effectsDirty || geometryChanged) {
+            // 位置回调、光源和快照可在同一帧多次失效。等图层变换真正生效后统一求值。
+            effectsDirty = false
+            observeReads { updateEffects() }
+        }
+        // 无 shader 的模糊链（包括 API 31/32）即使有光源或融球句柄也必须裁剪。
+        if (!shaderClipsBackdrop) {
             clipToOwnShape { drawCardContents() }
             return
         }
-        val p = padding
-        val budState = bud
-        if (budState != null && p > 0f) {
-            val drops = budState.frameDrops()
-            if (drops.isEmpty()) {
-                clipRect(-p, -p, size.width + p, size.height + p) { drawBackdropLayer() }
-            } else {
-                val cx = size.width * 0.5f
-                val cy = size.height * 0.5f
-                // 节点四周留 24px 安全边：模糊 / 折射 / Mirror 平铺在裁剪边界内仍与整层一致。
-                val m = 24f
-                var l = -m
-                var t = -m
-                var r = size.width + m
-                var b = size.height + m
-                for (i in drops.indices) {
-                    val d = drops[i]
-                    val rad = max(d.radiusX, d.radiusY) + d.softness + m
-                    l = min(l, cx + d.x - rad)
-                    t = min(t, cy + d.y - rad)
-                    r = max(r, cx + d.x + rad)
-                    b = max(b, cy + d.y + rad)
-                }
-                clipRect(
-                    max(l, -p),
-                    max(t, -p),
-                    min(r, size.width + p),
-                    min(b, size.height + p),
-                ) { drawBackdropLayer() }
-            }
+        // 滤镜输入仍保留模糊边距，输出只覆盖本节点和当前桥面、水滴。
+        val bounds = outputBounds
+        if (bounds == null) {
+            clipRect { drawBackdropLayer() }
         } else {
-            // 滤镜外扩再留 32px，边缘折射/反射采样跨过采样层边时结果与整层不裁逐像素一致。
-            val e = 32f
-            clipRect(-p - e, -p - e, size.width + p + e, size.height + p + e) { drawBackdropLayer() }
+            clipRect(bounds.left, bounds.top, bounds.right, bounds.bottom) { drawBackdropLayer() }
         }
         clipToOwnShape {
             onDrawSurface?.invoke(this)
             drawContent()
         }
     }
-    private fun ContentDrawScope.clipToOwnShape(block: ContentDrawScope.() -> Unit) {
+    private inline fun ContentDrawScope.clipToOwnShape(block: ContentDrawScope.() -> Unit) {
         val contentScope = this
         when (val outline = shapeProvider.shape.createOutline(size, layoutDirection, this)) {
             is Outline.Rectangle -> clipRect(
@@ -353,16 +396,11 @@ private class DrawBackdropNode(
             ) { contentScope.block() }
             is Outline.Rounded -> {
                 val roundRect = outline.roundRect
-                val w = size.width
-                val h = size.height
-                val radius = roundRect.topLeftCornerRadius.x
                 var path = clipPathCache
-                if (path == null || clipPathW != w || clipPathH != h || clipPathRadius != radius) {
+                if (path == null || clipRoundRect != roundRect) {
                     path = Path().apply { addRoundRect(roundRect) }
                     clipPathCache = path
-                    clipPathW = w
-                    clipPathH = h
-                    clipPathRadius = radius
+                    clipRoundRect = roundRect
                 }
                 clipPath(path) { contentScope.block() }
             }
@@ -377,90 +415,72 @@ private class DrawBackdropNode(
     override fun onGloballyPositioned(coordinates: LayoutCoordinates) {
         if (!coordinates.isAttached || !isAttached) return
         val layoutSize = coordinates.size
-        // 相同背景和按钮一起移动时，窗口坐标每帧都变，但采样位置、按钮间距没变。
-        // 平时也记录相对采样层的坐标，转场中允许 0.5px 浮点容差，避免缩放/拖动首帧反复重采样。
-        val source = (backdrop as? LayerBackdrop)?.layerCoordinates
-        val inTransit = currentValueOf(LocalGlassInTransit)
-        if (source != null && source.isAttached) {
-            val delta = try {
-                source.localPositionOf(coordinates)
-            } catch (_: Exception) {
-                null
-            }?.takeIf { it.x.isFinite() && it.y.isFinite() }
-            val prevDelta = lastDelta
-            val sameDelta = delta != null && prevDelta != null &&
-                abs(delta.x - prevDelta.x) < 0.5f &&
-                abs(delta.y - prevDelta.y) < 0.5f
-            if (inTransit && coordinates === layoutCoordinates && layoutSize == lastSize &&
-                source === lastSource && sameDelta
-            ) {
-                return
+        if (backdrop.isCoordinatesDependent) {
+            val source = (backdrop as? LayerBackdrop)?.layerCoordinates?.takeIf { it.isAttached }
+            val reference = source ?: coordinates.findRootCoordinates()
+            val valid = reference.readBackdropTransform(coordinates, sampleTransform)
+            val sameNode = coordinates === layoutCoordinates && layoutSize == lastSize && source === lastSource
+            if (valid && sameNode && source != null && (meltBinding == null || meltCoordinates === coordinates) &&
+                currentValueOf(LocalGlassInTransit) &&
+                sameTransitPlacement()
+            ) return
+            // 左上角固定时也可能发生缩放或旋转，单独比较位置会把上一帧纹理拉伸。
+            if (!valid || !sameNode || !sampleTransform.values.contentEquals(lastPlacement.values)) {
+                if (valid) lastPlacement.setFrom(sampleTransform)
+                invalidateDraw()
             }
             lastSource = source
-            lastDelta = delta
-        } else {
+            lastSize = layoutSize
+            layoutCoordinates = coordinates
+        } else if (layoutCoordinates != null) {
+            layoutCoordinates = null
             lastSource = null
-            lastDelta = null
+            invalidateDraw()
         }
         if (meltBinding != null && layoutSize.width > 1 && layoutSize.height > 1) {
             val shapeRadius = shapeProvider.innerShape.meltCornerRadiusPx(
                 Size(layoutSize.width.toFloat(), layoutSize.height.toFloat()),
                 requireDensity(),
             )
-            if (shapeRadius > 0f) meltBinding?.entry?.updateRadius(shapeRadius)
+            meltBinding?.entry?.updateRadius(shapeRadius)
         }
+        meltCoordinates = if (meltBinding != null) coordinates else null
         meltBinding?.entry?.onPositioned(coordinates)
-        if (backdrop.isCoordinatesDependent) {
-            layoutCoordinates = coordinates
-            val pos = try {
-                coordinates.positionInWindow()
-            } catch (_: Exception) {
-                null
-            }
-            if (pos != null && (pos.x != lastWindowX || pos.y != lastWindowY)) {
-                lastWindowX = pos.x
-                lastWindowY = pos.y
-                invalidateDraw()
-            }
-            val size = coordinates.size
-            if (size != lastSize) {
-                lastSize = size
-                invalidateDraw()
-            }
-        } else if (layoutCoordinates != null) {
-            layoutCoordinates = null
-            invalidateDraw()
+    }
+
+    private fun sameTransitPlacement(): Boolean {
+        val current = sampleTransform.values
+        val previous = lastPlacement.values
+        for (i in current.indices) {
+            if (current[i] == previous[i]) continue
+            // 页面转场只对平移分量保留半像素容差。
+            if (i !in 12..13 || abs(current[i] - previous[i]) >= 0.5f) return false
         }
+        return true
     }
-    private val geometryListener: () -> Unit = {
-        invalidateDrawCache()
-        invalidateDraw()
-    }
+
+    private val geometryListener: () -> Unit = { if (linked) invalidateDraw() }
 
     /** 只有本组融球开启的节点才订阅组内图层变换；光斑走自己的版本，不触发几何重算。 */
     fun updateGeometryListener() {
-        val melt = meltBinding?.registry?.config
-        val meltActive = melt != null && melt.enabled && melt.reach.value > 0f && melt.maxNeighbors > 0
-        val targetBinding = if (linked && meltActive) meltBinding else null
-        val targetRegistry = targetBinding?.registry
-        if (targetBinding === geometryBinding && targetRegistry === geometryRegistry) return
-        geometryBinding?.removeGeometryListener(geometryListener)
+        val registry = meltBinding?.registry?.takeIf { linked && it.meltActive }
+        if (registry === geometryRegistry) return
         geometryRegistry?.removeGeometryListener(geometryListener)
-        geometryBinding = targetBinding
-        geometryRegistry = targetRegistry
-        targetBinding?.addGeometryListener(geometryListener)
-        targetRegistry?.addGeometryListener(geometryListener)
+        geometryRegistry = registry
+        registry?.addGeometryListener(geometryListener)
     }
-    override fun onObservedReadsChanged() {
-        invalidateDrawCache()
-        invalidateDraw()
+    fun clearMeltPosition() {
+        meltBinding?.entry?.clearPosition(meltCoordinates)
+        meltCoordinates = null
     }
+    override fun onObservedReadsChanged() = invalidateDrawCache()
+
     fun invalidateDrawCache() {
-        observeEffects()
+        // 绘制过程中发出的 invalidateDraw 可能被父图层合并。下一次失效仍然要请求重绘。
+        effectsDirty = true
+        if (linked) invalidateDraw()
     }
-    private fun observeEffects() {
-        observeReads { updateEffects() }
-    }
+
     private fun updateEffects() {
         if (!isRenderEffectSupported()) {
             graphicsLayer?.apply {
@@ -468,31 +488,35 @@ private class DrawBackdropNode(
                 compositingStrategy = CompositingStrategy.Auto
             }
             padding = 0f
+            shaderClipsBackdrop = false
             return
         }
         val size = effectScope.size
         if (!(size.width > 0f) || !(size.height > 0f)) return
         val density = effectScope.density
-        val shapeRadius = shapeProvider.innerShape.meltCornerRadiusPx(size, Density(density))
-        lastMeltRadius = shapeRadius
-        if (shapeRadius > 0f) meltBinding?.entry?.updateRadius(shapeRadius)
-        val frame = buildMeltFrame(size, density)
-        val meltPad = meltPaddingPx(frame, density)
+        val shapeRadius = if (meltBinding != null) {
+            shapeProvider.innerShape.meltCornerRadiusPx(size, effectScope)
+        } else 0f
+        val frame = if (isRuntimeShaderEffectSupported()) buildMeltFrame(density) else null
+        // 水滴通常只在右侧。左上原点仍由 padding 决定，右侧按实际水滴补宽。
+        val bounds = frame?.takeIf { it.neighbors.isNotEmpty() || it.drops.isNotEmpty() }?.drawBounds(size)
+        val meltPad = if (bounds != null) maxOf(-bounds.left, -bounds.top, bounds.bottom - size.height) else 0f
         var appliedRadius = Float.NaN
         var appliedAppearance: GlassMeltAppearance? = null
-        LiveShaderBuildScope.withMelt(frame, meltToken) {
+        LiveShaderBuildScope.withMelt(frame, meltBinding != null) {
             effectScope.applyEffects(meltPad, effects)
             appliedRadius = LiveShaderBuildScope.appliedRadius
             appliedAppearance = LiveShaderBuildScope.appliedAppearance
         }
-        if (appliedAppearance != null) meltBinding?.entry?.updateAppearance(appliedAppearance)
-        val useRadius = if (appliedRadius.isFinite() && appliedRadius > 0f) appliedRadius else shapeRadius
+        meltBinding?.entry?.updateAppearance(appliedAppearance)
+        val useRadius = if (appliedRadius.isFinite()) appliedRadius else shapeRadius
         meltBinding?.entry?.updateRadius(useRadius)
         val effect = effectScope.renderEffect
+        // 相同的 G2 轮廓由 shader 做一次抗锯齿。无邻居时开关融球不应改变边缘透明度。
+        shaderClipsBackdrop = effect != null && appliedRadius.isFinite() &&
+            (bounds != null || matchesGlassOutline(size, appliedRadius))
         if (effect != null || effectScope.padding != 0f) {
             val layer = obtainGraphicsLayer()
-            // 带 RenderEffect 的玻璃节点启用 Offscreen 缓存：窗口其他区域动效重绘时复用
-            // 已算好的模糊+折射纹理，只有 recordLayer 重新采样时才重跑着色器。
             layer.compositingStrategy = if (effect != null) {
                 CompositingStrategy.Offscreen
             } else {
@@ -506,28 +530,42 @@ private class DrawBackdropNode(
             }
         }
         padding = effectScope.padding
+        outputBounds = if (shaderClipsBackdrop) bounds else null
+        extraRight = if (bounds != null && shaderClipsBackdrop && frame.drops.isNotEmpty()) {
+            (bounds.right - size.width - meltPad).toInt().coerceAtLeast(0)
+        } else 0
     }
 
-    /** 当前帧融球参数；没有邻居、水滴、光斑时返回 null，只有光斑时由调用方选择轻量高光程序。 */
-    private fun buildMeltFrame(size: Size, density: Float): GlassMeltUniforms? {
+    private fun matchesGlassOutline(size: Size, radius: Float): Boolean {
+        val shape = shapeProvider.innerShape as? ContinuousRoundedRectangle ?: return false
+        if (shape.continuity != Continuity.Default) return false
+        val corner = shape.topStart
+        if (corner != shape.topEnd || corner != shape.bottomStart || corner != shape.bottomEnd) return false
+        return abs(shape.meltCornerRadiusPx(size, effectScope) - radius) < 0.001f
+    }
+
+    // 在 draw 中订阅组版本，只有当前面板的几何或邻居参数变化时才更新渲染效果。
+    private fun updateMeltGeometry(density: Float): Boolean {
         val binding = meltBinding
+        val rect = if (binding != null && isRuntimeShaderEffectSupported()) binding.entry.currentRect() else null
+        val neighbors = if (rect != null && binding != null) binding.neighbors(rect, density) else emptyList()
+        val sx = rect?.sx ?: 1f
+        val sy = rect?.sy ?: 1f
+        val changed = neighbors !== lastNeighbors || (neighbors.isNotEmpty() || bud != null) &&
+            (sx != meltScaleX || sy != meltScaleY)
+        lastNeighbors = neighbors
+        meltScaleX = sx
+        meltScaleY = sy
+        return changed
+    }
+
+    private fun buildMeltFrame(density: Float): GlassMeltUniforms? {
         val bud = bud
         val ownLight = pressLight
-        if (binding == null && bud == null && ownLight == null) return null
-        var neighbors: List<com.haooz.softglass.melt.GlassMeltNeighbor> = emptyList()
-        var sx = 1f
-        var sy = 1f
-        // 自己是光源时光斑逐帧变化只失效这个节点；有邻居时 neighbors() 再订阅那些光源。
+        val neighbors = lastNeighbors
+        // 光斑和水滴可以只改变外观而不移动节点，保留对当前光源和动画的独立观察。
         ownLight?.version
-        if (binding != null && size.width > 0f && size.height > 0f) {
-            // currentRect() 实时读 boundsInRoot：自带按压缩放 / 拖拽位移，rAF 级准确
-            val rect = binding.entry.currentRect()
-            if (rect != null) {
-                sx = rect.sx
-                sy = rect.sy
-                neighbors = binding.neighbors(rect, density)
-            }
-        }
+        for (i in neighbors.indices) neighbors[i].pressLightState?.version
         val drops = bud?.frameDrops() ?: emptyList()
         val selfLight = ownLight?.snapshot()
         if (neighbors.isEmpty() && drops.isEmpty() && selfLight == null) return null
@@ -535,39 +573,25 @@ private class DrawBackdropNode(
             neighbors = neighbors,
             drops = drops,
             fadePx = 1.5f * density,
-            selfScaleX = sx,
-            selfScaleY = sy,
-            selfDistScale = 0.5f * (sx + sy),
+            selfScaleX = meltScaleX,
+            selfScaleY = meltScaleY,
+            selfDistScale = 0.5f * (meltScaleX + meltScaleY),
             selfLight = selfLight,
         )
-    }
-    private fun meltPaddingPx(frame: GlassMeltUniforms?, density: Float): Float {
-        var pad = 0f
-        if (frame?.neighbors?.isNotEmpty() == true) meltBinding?.let {
-            val reach = it.registry.config.reach.value * density
-            // 分界线在两块玻璃中间：每块最多要画到 reach / 2 再留几个像素给外鼓与抗锯齿
-            pad = max(pad, reach * 0.5f + 4f)
-        }
-        if (frame?.drops?.isNotEmpty() == true) bud?.let { pad = max(pad, it.paddingPx) }
-        return if (pad > 0f) ceil(pad) else 0f
     }
     private fun obtainGraphicsLayer(): GraphicsLayer =
         graphicsLayer ?: requireGraphicsContext().createGraphicsLayer().also { graphicsLayer = it }
     override fun onAttach() {
         linked = true
         if (ownsBinding) meltBinding?.attach()
+        meltBinding?.entry?.updateSolidColor(Color.Unspecified)
         updateGeometryListener()
         meltBinding?.entry?.updatePressLight(pressLight)
-        meltBinding?.entry?.let { entry ->
-            // 已经拿到过坐标（同节点重挂）时先把上一次的圆角补上
-            lastMeltRadius = entry.radius
-        }
-        observeEffects()
+        effectsDirty = true
     }
     override fun onDetach() {
         linked = false
-        geometryBinding?.removeGeometryListener(geometryListener)
-        geometryBinding = null
+        clearMeltPosition()
         geometryRegistry?.let { registry ->
             registry.removeGeometryListener(geometryListener)
             geometryRegistry = null
@@ -579,9 +603,19 @@ private class DrawBackdropNode(
             graphicsLayer = null
         }
         effectScope.reset()
+        lastNeighbors = emptyList()
+        meltScaleX = 1f
+        meltScaleY = 1f
+        recordedSource = null
         layoutCoordinates = null
+        lastSize = IntSize.Zero
         lastSource = null
-        lastDelta = null
+        lastPlacement.reset()
         clipPathCache = null
+        clipRoundRect = null
+        shaderClipsBackdrop = false
+        outputBounds = null
+        extraRight = 0
+        padding = 0f
     }
 }
