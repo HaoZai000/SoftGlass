@@ -13,6 +13,16 @@ data class G2Continuity(
     val capsuleProfile: G2Profile = G2Profile.Capsule,
 ) : AdvancedContinuity() {
 
+    // 圆角有足够空间时，八段肩部共享同一条单位曲线。只有受挤压或参数不同才重新求解。
+    private fun shoulder(extension: Double, arc: Double, curvature: Double): CubicBezier =
+        if (extension == profile.extendedFraction && arc == profile.arcFraction &&
+            curvature == profile.bezierCurvatureScale && curvature == profile.arcCurvatureScale
+        ) {
+            profile.baseBezier
+        } else {
+            G2Profile(extension, arc, curvature, curvature).baseBezier
+        }
+
     override fun createStandardRoundedRectanglePathSegments(
         width: Double,
         height: Double,
@@ -75,14 +85,14 @@ data class G2Continuity(
 
         // 同一角两条肩部的终点曲率须等于所接圆弧的曲率，不能按各自一侧的比例分开计算，
         // 否则交界处出现曲率跳变。
-        val bezierTLV = G2Profile(extFracTLV, arcFracTL, arcKScaleTL, arcKScaleTL).baseBezier
-        val bezierTLH = G2Profile(extFracTLH, arcFracTL, arcKScaleTL, arcKScaleTL).baseBezier
-        val bezierTRH = G2Profile(extFracTRH, arcFracTR, arcKScaleTR, arcKScaleTR).baseBezier
-        val bezierTRV = G2Profile(extFracTRV, arcFracTR, arcKScaleTR, arcKScaleTR).baseBezier
-        val bezierBRV = G2Profile(extFracBRV, arcFracBR, arcKScaleBR, arcKScaleBR).baseBezier
-        val bezierBRH = G2Profile(extFracBRH, arcFracBR, arcKScaleBR, arcKScaleBR).baseBezier
-        val bezierBLH = G2Profile(extFracBLH, arcFracBL, arcKScaleBL, arcKScaleBL).baseBezier
-        val bezierBLV = G2Profile(extFracBLV, arcFracBL, arcKScaleBL, arcKScaleBL).baseBezier
+        val bezierTLV = shoulder(extFracTLV, arcFracTL, arcKScaleTL)
+        val bezierTLH = shoulder(extFracTLH, arcFracTL, arcKScaleTL)
+        val bezierTRH = shoulder(extFracTRH, arcFracTR, arcKScaleTR)
+        val bezierTRV = shoulder(extFracTRV, arcFracTR, arcKScaleTR)
+        val bezierBRV = shoulder(extFracBRV, arcFracBR, arcKScaleBR)
+        val bezierBRH = shoulder(extFracBRH, arcFracBR, arcKScaleBR)
+        val bezierBLH = shoulder(extFracBLH, arcFracBL, arcKScaleBL)
+        val bezierBLV = shoulder(extFracBLV, arcFracBL, arcKScaleBL)
 
         return buildPathSegments {
             var x = 0.0
